@@ -132,6 +132,13 @@ private struct SecurityTab: View {
                 Text(L10n.text("Uses X25519 + Ed25519 mutual authentication and ChaCha20-Poly1305 encryption for all traffic. Legacy plaintext compatibility only applies to Tailscale/loopback peers."))
             }
             Section {
+                Toggle(L10n.text("Yield Compatible Input to Local User"), isOn: $settings.yieldToLocalInput)
+            } header: {
+                Text(L10n.text("Input Isolation & Coexistence"))
+            } footer: {
+                Text(L10n.text("When enabled, Compatible mode pauses remote mouse and keyboard injection for 1.5 seconds whenever you move the mouse or type locally on this Mac. Background mode runs Accessibility actions without stealing focus and never silently falls back to global input."))
+            }
+            Section {
                 if controller.trustedDevices.isEmpty {
                     Text(L10n.text("No trusted devices paired yet."))
                         .foregroundStyle(.secondary)
@@ -227,6 +234,9 @@ private struct TrustedDeviceRow: View {
                         Text(L10n.text("Read Only")).tag(DeviceInputMode.readOnly)
                     }
                     .pickerStyle(.segmented)
+                    Text(inputModeDescription(device.permissions.inputMode))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     HStack(spacing: 12) {
                         Toggle(L10n.text("View"), isOn: binding(\.allowView))
                         Toggle(L10n.text("Launch"), isOn: binding(\.allowLaunch))
@@ -241,6 +251,17 @@ private struct TrustedDeviceRow: View {
             }
         }
         .padding(.vertical, 4)
+    }
+
+    private func inputModeDescription(_ mode: DeviceInputMode) -> String {
+        switch mode {
+        case .background:
+            L10n.text("Independent background mode (AX semantic actions + experimental targeted input for simple apps; never silently falls back to global cursor).")
+        case .compatible:
+            L10n.text("Compatible mode (full global mouse/keyboard control for browsers, Office, CAD, and pro apps; yields while local user is active).")
+        case .readOnly:
+            L10n.text("Read-only mode (view windows and audio only; all remote input, actions, and unlock requests are rejected).")
+        }
     }
 
     private func binding<Value>(_ keyPath: WritableKeyPath<DevicePermissions, Value>) -> Binding<Value> {

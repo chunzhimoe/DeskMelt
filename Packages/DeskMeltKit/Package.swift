@@ -22,7 +22,7 @@ let package = Package(
     targets: [
         .target(name: "DMLocalization", resources: [.process("Resources")]),
         .target(name: "DMProtocol", dependencies: ["DMInput"]),
-        .target(name: "DMTransport", dependencies: ["DMProtocol"]),
+        .target(name: "DMTransport", dependencies: ["DMProtocol", "DMInput"]),
         .target(name: "DMVideo", dependencies: ["DMProtocol"]),
         .target(name: "DMAudio", dependencies: ["DMProtocol"]),
         .target(name: "DMInput"),

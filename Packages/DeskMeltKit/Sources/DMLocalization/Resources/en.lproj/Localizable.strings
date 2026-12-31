@@ -819,5 +819,13 @@
 "Utility" = "Utility";
 "When Whitelist Mode is on, only checked applications are visible, launchable, or streamable to remote clients (%lld shared)." = "When Whitelist Mode is on, only checked applications are visible, launchable, or streamable to remote clients (%lld shared).";
 "Whitelist Mode (Default Deny)" = "Whitelist Mode (Default Deny)";
+"Compatible mode (full global mouse/keyboard control for browsers, Office, CAD, and pro apps; yields while local user is active)." = "Compatible mode (full global mouse/keyboard control for browsers, Office, CAD, and pro apps; yields while local user is active).";
+"Independent background mode (AX semantic actions + experimental targeted input for simple apps; never silently falls back to global cursor)." = "Independent background mode (AX semantic actions + experimental targeted input for simple apps; never silently falls back to global cursor).";
+"Input Isolation & Coexistence" = "Input Isolation & Coexistence";
+"Read-only mode (view windows and audio only; all remote input, actions, and unlock requests are rejected)." = "Read-only mode (view windows and audio only; all remote input, actions, and unlock requests are rejected).";
+"Remote input paused while the local user is active." = "Remote input paused while the local user is active.";
+"Screen unlock requires Compatible input mode." = "Screen unlock requires Compatible input mode.";
+"When enabled, Compatible mode pauses remote mouse and keyboard injection for 1.5 seconds whenever you move the mouse or type locally on this Mac. Background mode runs Accessibility actions without stealing focus and never silently falls back to global input." = "When enabled, Compatible mode pauses remote mouse and keyboard injection for 1.5 seconds whenever you move the mouse or type locally on this Mac. Background mode runs Accessibility actions without stealing focus and never silently falls back to global input.";
+"Yield Compatible Input to Local User" = "Yield Compatible Input to Local User";
 "%lld devices" = "%lld devices";
 "easytier-cli failed: %@" = "easytier-cli failed: %@";

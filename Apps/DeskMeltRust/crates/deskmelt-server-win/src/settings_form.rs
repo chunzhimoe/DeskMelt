@@ -31,6 +31,7 @@ pub struct SettingsForm {
     pub easytier_cli_path: String,
     pub require_encryption: bool,
     pub allow_legacy_plaintext_on_tailscale: bool,
+    pub yield_to_local_input: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +64,7 @@ impl From<&Settings> for SettingsForm {
             easytier_cli_path: settings.easytier_cli_path.clone().unwrap_or_default(),
             require_encryption: settings.require_encryption,
             allow_legacy_plaintext_on_tailscale: settings.allow_legacy_plaintext_on_tailscale,
+            yield_to_local_input: settings.yield_to_local_input,
         }
     }
 }
@@ -123,6 +125,7 @@ impl SettingsForm {
         result.easytier_cli_path = opt_trimmed(&self.easytier_cli_path);
         result.require_encryption = self.require_encryption;
         result.allow_legacy_plaintext_on_tailscale = self.allow_legacy_plaintext_on_tailscale;
+        result.yield_to_local_input = self.yield_to_local_input;
         Ok(result)
     }
 }

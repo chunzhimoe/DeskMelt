@@ -784,5 +784,13 @@
 "Utility" = "实用工具";
 "When Whitelist Mode is on, only checked applications are visible, launchable, or streamable to remote clients (%lld shared)." = "开启白名单模式后，仅已勾选的应用对远程客户端可见、可启动及可串流（当前已共享 %lld 项）。";
 "Whitelist Mode (Default Deny)" = "白名单模式（默认不共享任何应用）";
+"Compatible mode (full global mouse/keyboard control for browsers, Office, CAD, and pro apps; yields while local user is active)." = "模式二（兼容操作模式）：完整全局键鼠控制，适用于浏览器、Office、CAD、专业剪辑等应用；检测到本机操作时自动避让。";
+"Independent background mode (AX semantic actions + experimental targeted input for simple apps; never silently falls back to global cursor)." = "模式一（独立操作模式）：不抢占本地光标与焦点，仅执行辅助功能语义操作及极简应用的实验性后台定向输入；不支持的操作明确拒绝，绝不静默降级。";
+"Input Isolation & Coexistence" = "输入隔离与本地共存";
+"Read-only mode (view windows and audio only; all remote input, actions, and unlock requests are rejected)." = "模式三（只读模式）：仅允许查看远程窗口与接收音频，服务端严格拒绝一切键鼠输入、元素操作、菜单与解锁请求。";
+"Remote input paused while the local user is active." = "检测到本机用户正在操作，远程输入已自动避让。";
+"Screen unlock requires Compatible input mode." = "解锁屏幕需要将该设备切换为兼容操作模式。";
+"When enabled, Compatible mode pauses remote mouse and keyboard injection for 1.5 seconds whenever you move the mouse or type locally on this Mac. Background mode runs Accessibility actions without stealing focus and never silently falls back to global input." = "开启后，当本机用户移动鼠标或敲击键盘时，兼容操作模式会自动暂停远程输入 1.5 秒以避免抢夺光标。独立操作模式仅执行不抢焦点的辅助功能及定向后台输入，绝不静默降级为全局输入。";
+"Yield Compatible Input to Local User" = "本地操作时自动避让兼容控制";
 "%lld devices" = "%lld 台设备";
 "easytier-cli failed: %@" = "easytier-cli 执行失败：%@";

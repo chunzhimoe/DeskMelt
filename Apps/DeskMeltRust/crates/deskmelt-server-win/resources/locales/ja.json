@@ -116,6 +116,7 @@
   "settings.device_fingerprint": "端末フィンガープリント",
   "settings.require_encryption": "暗号化接続を必須にする",
   "settings.allow_legacy_plaintext": "Tailscale で従来の平文接続を許可",
+  "settings.yield_to_local_input": "ローカルユーザーの操作中はリモート入力を一時譲歩",
   "settings.encryption_note": "Ed25519 + X25519 相互認証と ChaCha20-Poly1305 で全通信をエンドツーエンド暗号化します。",
   "settings.trusted_devices": "信頼済み端末",
   "settings.no_trusted_devices": "ペアリング済みの端末はまだありません。",

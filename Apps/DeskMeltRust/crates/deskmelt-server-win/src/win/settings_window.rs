@@ -132,6 +132,7 @@ enum Action {
     NewCode,
     ToggleRequireEncryption,
     ToggleAllowLegacyPlaintext,
+    ToggleYieldToLocalInput,
     ToggleDeviceControl(String),
     RevokeDevice(String),
     DeleteDevice(String),
@@ -203,6 +204,7 @@ struct State {
     device_fingerprint: String,
     require_encryption: bool,
     allow_legacy_plaintext_on_tailscale: bool,
+    yield_to_local_input: bool,
     copied_recently: bool,
     allows_other_users: bool,
     allows_file_transfer: bool,
@@ -707,6 +709,7 @@ fn create(server: Arc<Server>) -> Result<()> {
         device_fingerprint,
         require_encryption: settings.require_encryption,
         allow_legacy_plaintext_on_tailscale: settings.allow_legacy_plaintext_on_tailscale,
+        yield_to_local_input: settings.yield_to_local_input,
         copied_recently: false,
         allows_other_users: settings.allows_other_tailscale_users,
         allows_file_transfer: settings.allows_file_transfer,
@@ -1295,6 +1298,7 @@ fn paint(state: &mut State) -> EditRects {
     let device_fingerprint = state.device_fingerprint.clone();
     let require_encryption = state.require_encryption;
     let allow_legacy_plaintext = state.allow_legacy_plaintext_on_tailscale;
+    let yield_to_local_input = state.yield_to_local_input;
     let trusted_devices = if active_page == 1 { state.server.trusted_device_list() } else { Vec::new() };
     let sharing_policy = if active_page == APP_SHARING_PAGE {
         state.server.settings.read().unwrap().app_sharing_policy.clone()
@@ -1454,8 +1458,8 @@ fn paint(state: &mut State) -> EditRects {
                 ctx.c.text(&p_note, Rect::new(left + 4.0, y, CONTENT_WIDTH - 8.0, ph), &ctx.c.formats.note, ctx.c.palette.secondary);
                 y += ph + SECTION_GAP;
 
-                // Security: Encryption & Device Fingerprint card
-                let enc_card_h = row_h * 3.0;
+                // Security: Encryption, Device Fingerprint & Local Coexistence card
+                let enc_card_h = row_h * 4.0;
                 ctx.section_card(Rect::new(left, y, CONTENT_WIDTH, enc_card_h));
                 ctx.c.text(&text("settings.device_fingerprint", &[]), Rect::new(inner_x, y, 170.0, row_h), &ctx.c.formats.body_vcenter, ctx.c.palette.text);
                 ctx.c.text(&device_fingerprint, Rect::new(inner_x + 170.0, y, inner_w - 170.0, row_h), &ctx.c.formats.mono_right, ctx.c.palette.secondary);
@@ -1474,6 +1478,14 @@ fn paint(state: &mut State) -> EditRects {
                     allow_legacy_plaintext,
                     require_encryption,
                     Action::ToggleAllowLegacyPlaintext,
+                );
+                ctx.c.line((inner_x, y + 3.0 * row_h), (inner_x + inner_w, y + 3.0 * row_h), ctx.c.palette.divider, 1.0);
+                ctx.draw_checkbox(
+                    Rect::new(inner_x, y + 3.0 * row_h + SECTION_ROW_PAD_Y, inner_w, CONTROL_HEIGHT),
+                    &text("settings.yield_to_local_input", &[]),
+                    yield_to_local_input,
+                    true,
+                    Action::ToggleYieldToLocalInput,
                 );
                 y += enc_card_h + 6.0;
 
@@ -2123,6 +2135,7 @@ fn save_current() -> bool {
             state.easytier_cli_path.clone(),
             state.require_encryption,
             state.allow_legacy_plaintext_on_tailscale,
+            state.yield_to_local_input,
         ))
     });
     let Some((
@@ -2146,6 +2159,7 @@ fn save_current() -> bool {
         easytier_cli_path,
         require_encryption,
         allow_legacy_plaintext_on_tailscale,
+        yield_to_local_input,
     )) = snapshot
     else {
         return true;
@@ -2178,6 +2192,7 @@ fn save_current() -> bool {
         easytier_cli_path,
         require_encryption,
         allow_legacy_plaintext_on_tailscale,
+        yield_to_local_input,
     };
 
     let result = {
@@ -2559,6 +2574,25 @@ fn act(action: Action, anchor: Option<Rect>) {
                     WINDOW.with(|slot| {
                         if let Some(s) = slot.borrow_mut().as_mut() {
                             s.allow_legacy_plaintext_on_tailscale = prev;
+                        }
+                    });
+                }
+                invalidate(hwnd);
+            }
+        }
+        Action::ToggleYieldToLocalInput => {
+            let prev = WINDOW.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                let s = slot.as_mut()?;
+                let prev = s.yield_to_local_input;
+                s.yield_to_local_input = !prev;
+                Some((s.hwnd, prev))
+            });
+            if let Some((hwnd, prev)) = prev {
+                if !save_current() {
+                    WINDOW.with(|slot| {
+                        if let Some(s) = slot.borrow_mut().as_mut() {
+                            s.yield_to_local_input = prev;
                         }
                     });
                 }

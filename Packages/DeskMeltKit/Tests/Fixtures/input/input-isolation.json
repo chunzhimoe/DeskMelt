@@ -1,0 +1,413 @@
+{
+  "about": "Shared parity fixture for P-input-isolation: deterministic app compatibility classification, strict 3-mode dispatch decisions (proving zero silent downgrade from background to compatible global), and LocalActivityGuard coexistence cooldown behavior.",
+  "classificationCases": [
+    {
+      "name": "windows notepad classic win32",
+      "appIdentifier": "notepad.exe",
+      "windowClass": "Notepad",
+      "isElevated": false,
+      "expected": "background_experimental"
+    },
+    {
+      "name": "windows notepad elevated overrides to compatible_only",
+      "appIdentifier": "notepad.exe",
+      "windowClass": "Notepad",
+      "isElevated": true,
+      "expected": "compatible_only"
+    },
+    {
+      "name": "windows notepad package id",
+      "appIdentifier": "win.notepad.11",
+      "windowClass": null,
+      "isElevated": false,
+      "expected": "background_experimental"
+    },
+    {
+      "name": "macos textedit",
+      "appIdentifier": "com.apple.TextEdit",
+      "windowClass": null,
+      "isElevated": false,
+      "expected": "background_experimental"
+    },
+    {
+      "name": "macos calculator",
+      "appIdentifier": "com.apple.calculator",
+      "windowClass": null,
+      "isElevated": false,
+      "expected": "background_experimental"
+    },
+    {
+      "name": "windows uwp calculator ApplicationFrameWindow is compatible_only",
+      "appIdentifier": "calc.exe",
+      "windowClass": "ApplicationFrameWindow",
+      "isElevated": false,
+      "expected": "compatible_only"
+    },
+    {
+      "name": "google chrome macos",
+      "appIdentifier": "com.google.Chrome",
+      "windowClass": null,
+      "isElevated": false,
+      "expected": "compatible_only"
+    },
+    {
+      "name": "chrome windows widget class",
+      "appIdentifier": "custom-browser.exe",
+      "windowClass": "Chrome_WidgetWin_1",
+      "isElevated": false,
+      "expected": "compatible_only"
+    },
+    {
+      "name": "microsoft edge",
+      "appIdentifier": "msedge.exe",
+      "windowClass": "Chrome_WidgetWin_1",
+      "isElevated": false,
+      "expected": "compatible_only"
+    },
+    {
+      "name": "vs code macos",
+      "appIdentifier": "com.microsoft.VSCode",
+      "windowClass": null,
+      "isElevated": false,
+      "expected": "compatible_only"
+    },
+    {
+      "name": "vs code windows executable",
+      "appIdentifier": "Code.exe",
+      "windowClass": null,
+      "isElevated": false,
+      "expected": "compatible_only"
+    },
+    {
+      "name": "electron app",
+      "appIdentifier": "com.slack.electron",
+      "windowClass": null,
+      "isElevated": false,
+      "expected": "compatible_only"
+    },
+    {
+      "name": "autocad windows exe",
+      "appIdentifier": "acad.exe",
+      "windowClass": null,
+      "isElevated": false,
+      "expected": "compatible_only"
+    },
+    {
+      "name": "autocad macos bundle",
+      "appIdentifier": "com.autodesk.AutoCAD",
+      "windowClass": null,
+      "isElevated": false,
+      "expected": "compatible_only"
+    },
+    {
+      "name": "solidworks windows exe",
+      "appIdentifier": "SLDWORKS.exe",
+      "windowClass": null,
+      "isElevated": false,
+      "expected": "compatible_only"
+    },
+    {
+      "name": "solidworks name",
+      "appIdentifier": "SolidWorks",
+      "windowClass": null,
+      "isElevated": false,
+      "expected": "compatible_only"
+    },
+    {
+      "name": "adobe photoshop",
+      "appIdentifier": "com.adobe.Photoshop",
+      "windowClass": null,
+      "isElevated": false,
+      "expected": "compatible_only"
+    },
+    {
+      "name": "microsoft word windows",
+      "appIdentifier": "WINWORD.EXE",
+      "windowClass": "OpusApp",
+      "isElevated": false,
+      "expected": "compatible_only"
+    },
+    {
+      "name": "microsoft excel windows",
+      "appIdentifier": "EXCEL.EXE",
+      "windowClass": "XLMAIN",
+      "isElevated": false,
+      "expected": "compatible_only"
+    },
+    {
+      "name": "microsoft powerpoint windows",
+      "appIdentifier": "POWERPNT.EXE",
+      "windowClass": "PPTFrameClass",
+      "isElevated": false,
+      "expected": "compatible_only"
+    },
+    {
+      "name": "apple xcode",
+      "appIdentifier": "com.apple.dt.Xcode",
+      "windowClass": null,
+      "isElevated": false,
+      "expected": "compatible_only"
+    },
+    {
+      "name": "apple final cut pro bundle",
+      "appIdentifier": "com.apple.FinalCut",
+      "windowClass": null,
+      "isElevated": false,
+      "expected": "compatible_only"
+    },
+    {
+      "name": "apple final cut pro display name",
+      "appIdentifier": "Final Cut Pro",
+      "windowClass": null,
+      "isElevated": false,
+      "expected": "compatible_only"
+    },
+    {
+      "name": "apple safari",
+      "appIdentifier": "com.apple.Safari",
+      "windowClass": null,
+      "isElevated": false,
+      "expected": "compatible_only"
+    },
+    {
+      "name": "mozilla firefox",
+      "appIdentifier": "org.mozilla.firefox",
+      "windowClass": null,
+      "isElevated": false,
+      "expected": "compatible_only"
+    },
+    {
+      "name": "unknown native app defaults to semantic_supported",
+      "appIdentifier": "com.apple.Preview",
+      "windowClass": null,
+      "isElevated": false,
+      "expected": "semantic_supported"
+    },
+    {
+      "name": "unicode viewer does not falsely match code token",
+      "appIdentifier": "com.example.UnicodeViewer",
+      "windowClass": null,
+      "isElevated": false,
+      "expected": "semantic_supported"
+    },
+    {
+      "name": "unknown elevated app is compatible_only",
+      "appIdentifier": "com.example.AdminTool",
+      "windowClass": null,
+      "isElevated": true,
+      "expected": "compatible_only"
+    }
+  ],
+  "dispatchCases": [
+    {
+      "name": "read_only rejects semantic_action",
+      "mode": "read_only",
+      "event": "semantic_action",
+      "tier": "background_experimental",
+      "localUserActive": false,
+      "expected": "reject_read_only"
+    },
+    {
+      "name": "read_only rejects plain_text",
+      "mode": "read_only",
+      "event": "plain_text",
+      "tier": "background_experimental",
+      "localUserActive": false,
+      "expected": "reject_read_only"
+    },
+    {
+      "name": "read_only rejects window_lifecycle even when local user active",
+      "mode": "read_only",
+      "event": "window_lifecycle",
+      "tier": "semantic_supported",
+      "localUserActive": true,
+      "expected": "reject_read_only"
+    },
+    {
+      "name": "compatible executes global when local user idle",
+      "mode": "compatible",
+      "event": "mouse_drag",
+      "tier": "compatible_only",
+      "localUserActive": false,
+      "expected": "execute_compatible_global"
+    },
+    {
+      "name": "compatible yields when local user active",
+      "mode": "compatible",
+      "event": "mouse_click",
+      "tier": "compatible_only",
+      "localUserActive": true,
+      "expected": "yield_to_local_user"
+    },
+    {
+      "name": "compatible yields keyboard input when local user active",
+      "mode": "compatible",
+      "event": "modifier_chord",
+      "tier": "background_experimental",
+      "localUserActive": true,
+      "expected": "yield_to_local_user"
+    },
+    {
+      "name": "background semantic_action runs semantically on semantic_supported",
+      "mode": "background",
+      "event": "semantic_action",
+      "tier": "semantic_supported",
+      "localUserActive": true,
+      "expected": "execute_background_semantic"
+    },
+    {
+      "name": "background window_lifecycle runs semantically on compatible_only",
+      "mode": "background",
+      "event": "window_lifecycle",
+      "tier": "compatible_only",
+      "localUserActive": true,
+      "expected": "execute_background_semantic"
+    },
+    {
+      "name": "background plain_text executes targeted on background_experimental",
+      "mode": "background",
+      "event": "plain_text",
+      "tier": "background_experimental",
+      "localUserActive": true,
+      "expected": "execute_background_targeted"
+    },
+    {
+      "name": "background plain_key executes targeted on background_experimental",
+      "mode": "background",
+      "event": "plain_key",
+      "tier": "background_experimental",
+      "localUserActive": false,
+      "expected": "execute_background_targeted"
+    },
+    {
+      "name": "background mouse_click executes targeted on background_experimental",
+      "mode": "background",
+      "event": "mouse_click",
+      "tier": "background_experimental",
+      "localUserActive": false,
+      "expected": "execute_background_targeted"
+    },
+    {
+      "name": "background scroll executes targeted on background_experimental",
+      "mode": "background",
+      "event": "scroll",
+      "tier": "background_experimental",
+      "localUserActive": false,
+      "expected": "execute_background_targeted"
+    },
+    {
+      "name": "background plain_text rejects on semantic_supported (no silent downgrade)",
+      "mode": "background",
+      "event": "plain_text",
+      "tier": "semantic_supported",
+      "localUserActive": false,
+      "expected": "reject_unsupported_in_background"
+    },
+    {
+      "name": "background mouse_click rejects on compatible_only (no silent downgrade)",
+      "mode": "background",
+      "event": "mouse_click",
+      "tier": "compatible_only",
+      "localUserActive": false,
+      "expected": "reject_unsupported_in_background"
+    },
+    {
+      "name": "background scroll rejects on compatible_only (no silent downgrade)",
+      "mode": "background",
+      "event": "scroll",
+      "tier": "compatible_only",
+      "localUserActive": false,
+      "expected": "reject_unsupported_in_background"
+    },
+    {
+      "name": "background modifier_chord always rejects even on background_experimental",
+      "mode": "background",
+      "event": "modifier_chord",
+      "tier": "background_experimental",
+      "localUserActive": false,
+      "expected": "reject_unsupported_in_background"
+    },
+    {
+      "name": "background mouse_drag always rejects even on background_experimental",
+      "mode": "background",
+      "event": "mouse_drag",
+      "tier": "background_experimental",
+      "localUserActive": false,
+      "expected": "reject_unsupported_in_background"
+    },
+    {
+      "name": "background ime_switch always rejects even on background_experimental",
+      "mode": "background",
+      "event": "ime_switch",
+      "tier": "background_experimental",
+      "localUserActive": false,
+      "expected": "reject_unsupported_in_background"
+    }
+  ],
+  "localActivityGuardScenarios": [
+    {
+      "name": "ignores own injected event then yields on real local activity and expires after 1500ms",
+      "yieldWindowMs": 1500,
+      "selfInjectionToleranceMs": 120,
+      "steps": [
+        {
+          "action": "observe_system_input",
+          "lastInputMs": 0,
+          "nowMs": 2000,
+          "expectedActive": false
+        },
+        {
+          "action": "record_self_injection",
+          "nowMs": 2000
+        },
+        {
+          "action": "observe_system_input",
+          "lastInputMs": 2015,
+          "nowMs": 2030,
+          "expectedActive": false
+        },
+        {
+          "action": "observe_system_input",
+          "lastInputMs": 2250,
+          "nowMs": 2260,
+          "expectedActive": true
+        },
+        {
+          "action": "check_active",
+          "nowMs": 3749,
+          "expectedActive": true
+        },
+        {
+          "action": "check_active",
+          "nowMs": 3750,
+          "expectedActive": false
+        }
+      ]
+    },
+    {
+      "name": "explicit local activity overrides self injection immediately",
+      "yieldWindowMs": 1500,
+      "selfInjectionToleranceMs": 120,
+      "steps": [
+        {
+          "action": "record_self_injection",
+          "nowMs": 5000
+        },
+        {
+          "action": "record_local_activity",
+          "nowMs": 5010
+        },
+        {
+          "action": "check_active",
+          "nowMs": 5050,
+          "expectedActive": true
+        },
+        {
+          "action": "check_active",
+          "nowMs": 6510,
+          "expectedActive": false
+        }
+      ]
+    }
+  ]
+}

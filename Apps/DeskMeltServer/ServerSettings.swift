@@ -33,6 +33,8 @@ final class ServerSettings {
         /// Phase 3 default-deny application sharing whitelist and user-added `.app` paths.
         var appSharingPolicy: AppSharingPolicy = .defaultDeny
         var customAppPaths: [String] = []
+        /// Phase 6 coexistence guard: yield Compatible-mode global input while the local Mac user is active.
+        var yieldToLocalInput: Bool = true
 
         func networkPolicy(dynamicEasyTierCidrs: [CIDRPrefix] = []) -> NetworkPolicy {
             NetworkPolicy(
@@ -74,6 +76,7 @@ final class ServerSettings {
         static let allowLegacyPlaintextOnTailscale = "allowLegacyPlaintextOnTailscale"
         static let appSharingPolicy = "appSharingPolicy"
         static let customAppPaths = "customAppPaths"
+        static let yieldToLocalInput = "yieldToLocalInput"
     }
 
     nonisolated static let current = Mutex(Snapshot(serverName: "", pairingCode: "", allowsOtherTailscaleUsers: false,
@@ -120,6 +123,7 @@ final class ServerSettings {
     var allowLegacyPlaintextOnTailscale: Bool { didSet { save(allowLegacyPlaintextOnTailscale, Key.allowLegacyPlaintextOnTailscale) } }
     var appSharingPolicy: AppSharingPolicy { didSet { saveCodable(appSharingPolicy, Key.appSharingPolicy) } }
     var customAppPaths: [String] { didSet { save(customAppPaths, Key.customAppPaths) } }
+    var yieldToLocalInput: Bool { didSet { save(yieldToLocalInput, Key.yieldToLocalInput) } }
     private(set) var pairingCode: String
 
     init(config: ServerInstanceConfig) {
@@ -148,6 +152,7 @@ final class ServerSettings {
         appSharingPolicy = defaults.data(forKey: Key.appSharingPolicy)
             .flatMap { try? JSONDecoder().decode(AppSharingPolicy.self, from: $0) } ?? .defaultDeny
         customAppPaths = defaults.stringArray(forKey: Key.customAppPaths) ?? []
+        yieldToLocalInput = defaults.object(forKey: Key.yieldToLocalInput) as? Bool ?? true
         pairingCode = KeychainStore.read(service: config.pairingCodeService, account: config.pairingCodeAccount) ?? ""
         if pairingCode.isEmpty { regeneratePairingCode() }
         publish()
@@ -247,7 +252,8 @@ final class ServerSettings {
                                 requireEncryption: requireEncryption,
                                 allowLegacyPlaintextOnTailscale: allowLegacyPlaintextOnTailscale,
                                 appSharingPolicy: appSharingPolicy,
-                                customAppPaths: customAppPaths)
+                                customAppPaths: customAppPaths,
+                                yieldToLocalInput: yieldToLocalInput)
         Self.current.withLock { $0 = snapshot }
     }
 }

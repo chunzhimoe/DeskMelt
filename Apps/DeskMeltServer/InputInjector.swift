@@ -18,6 +18,10 @@ final class InputInjector: @unchecked Sendable {
         var frameHint: CGRect
         /// Set for a display stream: positions map to this frame and nothing is activated.
         var displayFrame: CGRect? = nil
+        /// Application identifier (bundle ID or app name) for `InputIsolationPolicy.classifyAppCompatibility`.
+        var appIdentifier: String = ""
+        /// Whether the target window is elevated/input-blocked.
+        var isElevated: Bool = false
     }
 
     private static let logger = Logger(subsystem: "com.dmng.deskmelt.DeskMeltServer", category: "input")
@@ -53,6 +57,10 @@ final class InputInjector: @unchecked Sendable {
     /// 変換, 無変換, カタカナひらがな and 半角/全角 arrive as codes of their own (protocol 25): what a Mac does with them.
     /// Only the input queue touches it.
     private var inputMethodKeys: InputMethodKeyResolver
+    /// Layer 1A/1B background input engine (zero silent downgrade to global HID).
+    private let backgroundInjector = BackgroundInputInjector()
+    /// Coexistence guard that yields Compatible-mode global input while the local Mac user is active.
+    private let localActivity = LocalActivityMonitor()
 
     /// - Parameters:
     ///   - keyboardType: The client's `LMGetKbdType()`, so that key codes produce the client's layout.
@@ -98,19 +106,39 @@ final class InputInjector: @unchecked Sendable {
         }
     }
 
-    func focus(_ target: Target) {
-        queue.async { [self] in activateIfNeeded(target, force: true) }
+    /// Whether the local Mac user is currently active according to the coexistence guard.
+    var isLocalUserActive: Bool {
+        localActivity.isLocalUserActive()
+    }
+
+    func focus(_ target: Target, inputMode: DeviceInputMode = .compatible, yieldToLocalInput: Bool = true) {
+        queue.async { [self] in
+            guard !isStopped.withLock({ $0 }) else { return }
+            guard inputMode == .compatible else { return }
+            if yieldToLocalInput, localActivity.isLocalUserActive() { return }
+            activateIfNeeded(target, force: true)
+        }
     }
 
     /// Drops files on the window at `position`: brings it to the front, then drags the files there with the pointer
     /// (`DropSource`). The input queued after this waits for the drop. `completion` gets whether an app took the drop;
     /// false means the caller keeps the files (saves them).
-    func drop(files: [URL], at position: NormalizedPoint, for target: Target, completion: @escaping @Sendable (Bool) -> Void) {
+    func drop(
+        files: [URL],
+        at position: NormalizedPoint,
+        for target: Target,
+        inputMode: DeviceInputMode = .compatible,
+        yieldToLocalInput: Bool = true,
+        completion: @escaping @Sendable (Bool) -> Void
+    ) {
         queue.async { [self] in
+            guard inputMode == .compatible else { return completion(false) }
+            if yieldToLocalInput, localActivity.isLocalUserActive() { return completion(false) }
             activateIfNeeded(target, force: true)
             // The activated app needs a moment before it takes a drop.
             Thread.sleep(forTimeInterval: 0.15)
             guard let point = globalPoint(position, for: target) else { return completion(false) }
+            localActivity.recordSelfInjection(pointer: point)
             let finished = DispatchSemaphore(value: 0)
             let result = DropResult()
             Task { @MainActor in
@@ -152,11 +180,47 @@ final class InputInjector: @unchecked Sendable {
     /// `beforePosting` runs on the input queue once the window is in front, just before a press, a key or text is posted;
     /// not when the event is dropped (no point for a click, a key that is not sent). The operation ledger records there
     /// (G-99).
-    func handle(_ event: InputEvent, for target: Target, beforePosting: (@Sendable () -> Void)? = nil) {
+    func handle(
+        _ event: InputEvent,
+        for target: Target,
+        inputMode: DeviceInputMode = .compatible,
+        yieldToLocalInput: Bool = true,
+        beforePosting: (@Sendable () -> Void)? = nil,
+        onRejected: (@Sendable (InputDispatchDecision, String) -> Void)? = nil
+    ) {
         let enqueued = ProcessInfo.processInfo.systemUptime
         queue.async { [self] in
             guard !isStopped.withLock({ $0 }) else { return }
-            inject(event, for: target, enqueued: enqueued, beforePosting: beforePosting)
+            switch inputMode {
+            case .readOnly:
+                onRejected?(.rejectReadOnly, "This device is in Read Only input mode.")
+                return
+            case .background:
+                let outcome = backgroundInjector.handle(
+                    event,
+                    for: target,
+                    appIdentifier: target.appIdentifier,
+                    isElevated: target.isElevated
+                )
+                switch outcome {
+                case .deliveredSemantic, .deliveredTargeted:
+                    beforePosting?()
+                case .ignoredNoOp:
+                    break
+                case .unsupported(let reason), .failed(let reason):
+                    onRejected?(.rejectUnsupportedInBackground, reason)
+                }
+                // Strict zero-silent-downgrade: NEVER fall through to global `.cghidEventTap` injection.
+                return
+            case .compatible:
+                if yieldToLocalInput, localActivity.isLocalUserActive() {
+                    // Release any previously held remote buttons/keys so nothing gets stuck while yielding.
+                    releasePressed(streamID: nil)
+                    onRejected?(.yieldToLocalUser, "Remote input paused while the local user is active.")
+                    return
+                }
+                inject(event, for: target, enqueued: enqueued, beforePosting: beforePosting)
+            }
         }
     }
 
@@ -375,6 +439,7 @@ final class InputInjector: @unchecked Sendable {
                 guard let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: isDown) else { continue }
                 event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
                 SyntheticTextEvent.mark(event)
+                localActivity.recordSelfInjection()
                 event.post(tap: .cghidEventTap)
             }
             Thread.sleep(forTimeInterval: pause)
@@ -486,6 +551,7 @@ final class InputInjector: @unchecked Sendable {
         guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: button) else { return }
         event.setIntegerValueField(.mouseEventClickState, value: Int64(max(clickCount, 1)))
         event.flags = CGEventFlags(rawValue: modifiers)
+        localActivity.recordSelfInjection(pointer: point)
         event.post(tap: .cghidEventTap)
         lastPostedFlags = modifiers
     }
@@ -498,6 +564,7 @@ final class InputInjector: @unchecked Sendable {
         event.setIntegerValueField(.scrollWheelEventIsContinuous, value: scroll.isContinuous ? 1 : 0)
         event.setIntegerValueField(.scrollWheelEventScrollPhase, value: scroll.scrollPhase)
         event.setIntegerValueField(.scrollWheelEventMomentumPhase, value: scroll.momentumPhase)
+        localActivity.recordSelfInjection(pointer: point)
         event.post(tap: .cghidEventTap)
         lastPostedFlags = scroll.modifiers
     }
@@ -506,6 +573,7 @@ final class InputInjector: @unchecked Sendable {
         guard let event = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: isDown) else { return }
         event.flags = CGEventFlags(rawValue: modifiers)
         if isRepeat { event.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
+        localActivity.recordSelfInjection()
         event.post(tap: .cghidEventTap)
         lastPostedFlags = modifiers
     }

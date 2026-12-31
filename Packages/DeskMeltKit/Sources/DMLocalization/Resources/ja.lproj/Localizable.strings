@@ -819,5 +819,13 @@
 "Utility" = "ユーティリティ";
 "When Whitelist Mode is on, only checked applications are visible, launchable, or streamable to remote clients (%lld shared)." = "ホワイトリストモードがオンのとき、チェックしたアプリのみがクライアントから表示・起動・ストリーミングできます（%lld件共有中）。";
 "Whitelist Mode (Default Deny)" = "ホワイトリストモード（デフォルト拒否）";
+"Compatible mode (full global mouse/keyboard control for browsers, Office, CAD, and pro apps; yields while local user is active)." = "互換モード（ブラウザ、Office、CADなどの完全なグローバルマウス・キーボード操作。ローカル操作時は自動で譲ります）。";
+"Independent background mode (AX semantic actions + experimental targeted input for simple apps; never silently falls back to global cursor)." = "独立バックグラウンドモード（フォーカスを奪わないアクセシビリティ操作と一部アプリの実験的ターゲット入力。グローバル操作へ暗黙にフォールバックしません）。";
+"Input Isolation & Coexistence" = "入力分離とローカル共存";
+"Read-only mode (view windows and audio only; all remote input, actions, and unlock requests are rejected)." = "閲覧のみモード（画面表示と音声のみ。すべてのリモート入力・操作・ロック解除要求を拒否します）。";
+"Remote input paused while the local user is active." = "ローカルユーザーが操作中のためリモート入力を一時停止しています。";
+"Screen unlock requires Compatible input mode." = "画面のロック解除には互換入力モードが必要です。";
+"When enabled, Compatible mode pauses remote mouse and keyboard injection for 1.5 seconds whenever you move the mouse or type locally on this Mac. Background mode runs Accessibility actions without stealing focus and never silently falls back to global input." = "オンにすると、このMacでローカルのマウスやキーボードを操作した際、互換モードのリモート入力を1.5秒間一時停止します。バックグラウンドモードはフォーカスを奪わずにアクセシビリティ操作を実行し、グローバル入力へ暗黙にフォールバックしません。";
+"Yield Compatible Input to Local User" = "ローカル操作時に互換入力を譲る";
 "%lld devices" = "%lld台のデバイス";
 "easytier-cli failed: %@" = "easytier-cliが失敗しました: %@";

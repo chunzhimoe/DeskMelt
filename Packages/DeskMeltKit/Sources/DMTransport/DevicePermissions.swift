@@ -1,12 +1,9 @@
+import DMInput
 import Foundation
 import Synchronization
 
-/// Input delivery mode granted to a trusted client device.
-public enum DeviceInputMode: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
-    case readOnly = "read_only"
-    case background = "background"
-    case compatible = "compatible"
-}
+/// Re-exported from `DMInput` so callers importing `DMTransport` continue to see `DeviceInputMode`.
+public typealias DeviceInputMode = DMInput.DeviceInputMode
 
 /// High-level remote capability enforced server-side per trusted device.
 public enum DeviceAction: String, Codable, Sendable, Equatable, Hashable, CaseIterable {

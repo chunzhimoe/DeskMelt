@@ -1706,6 +1706,26 @@
           "symbol": "WheelDrag"
         }
       ]
+    },
+    {
+      "id": "P-input-isolation",
+      "title": "3-mode input isolation policy, app compatibility classifier, and local-user coexistence guard (zero silent downgrade)",
+      "status": "fixture",
+      "fixtures": [
+        "input/input-isolation.json"
+      ],
+      "swift": [
+        {
+          "path": "Packages/DeskMeltKit/Sources/DMInput/InputIsolationPolicy.swift",
+          "symbol": "decideInputDispatch"
+        }
+      ],
+      "rust": [
+        {
+          "path": "Apps/DeskMeltRust/crates/dm-core/src/input_isolation.rs",
+          "symbol": "decide_input_dispatch"
+        }
+      ]
     }
   ]
 }

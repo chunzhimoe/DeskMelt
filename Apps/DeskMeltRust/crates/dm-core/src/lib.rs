@@ -23,6 +23,7 @@ pub mod even_window;
 pub mod file_date;
 pub mod flow;
 pub mod gamepad;
+pub mod input_isolation;
 pub mod input_reach;
 pub mod keymap;
 pub mod localization;

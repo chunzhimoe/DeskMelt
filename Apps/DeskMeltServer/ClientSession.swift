@@ -298,7 +298,7 @@ final class ClientSession: @unchecked Sendable {
             }
         case .launchApp(let bundleID):
             guard sharingPolicy.isLaunchAllowed(bundleID, deviceId: activeDeviceID, permissions: permissions) else {
-                send(.error(L10n.text("This device does not have permission to launch this app.")))
+                send(.error(message: L10n.text("This device does not have permission to launch this app.")))
                 return
             }
             perform {
@@ -309,7 +309,7 @@ final class ClientSession: @unchecked Sendable {
             }
         case .closeRemoteWindow(let windowID):
             guard permissions.permitsAction(.control) else {
-                send(.error(L10n.text("This device does not have control permission.")))
+                send(.error(message: L10n.text("This device does not have control permission.")))
                 return
             }
             perform {
@@ -321,7 +321,7 @@ final class ClientSession: @unchecked Sendable {
             guard permissions.permitsAction(.control),
                   sharingPolicy.isAppAllowed(bundleID, deviceId: activeDeviceID, permissions: permissions)
             else {
-                send(.error(L10n.text("This device does not have control permission.")))
+                send(.error(message: L10n.text("This device does not have control permission.")))
                 return
             }
             perform { [connection] in
@@ -366,7 +366,7 @@ final class ClientSession: @unchecked Sendable {
                                                                                              permissions: permissions)) }
         case .openStream(let request):
             guard permissions.permitsAction(.view) else {
-                send(.error(L10n.text("This device does not have view permission.")))
+                send(.error(message: L10n.text("This device does not have view permission.")))
                 return
             }
             openStream(request, policy: sharingPolicy, deviceId: activeDeviceID, permissions: permissions)
@@ -390,7 +390,11 @@ final class ClientSession: @unchecked Sendable {
             setAudioMode(mode)
         case .unlockScreen(let password):
             guard permissions.permitsAction(.control) else {
-                send(.error(L10n.text("This device does not have control permission.")))
+                send(.error(message: L10n.text("This device does not have control permission.")))
+                return
+            }
+            guard permissions.inputMode == .compatible else {
+                send(.error(message: L10n.text("Screen unlock requires Compatible input mode.")))
                 return
             }
             unlockScreen(password: password)
@@ -434,8 +438,12 @@ final class ClientSession: @unchecked Sendable {
             noteChosen(streamID)
             // A display has no window to bring to the front and no menus of its own.
             guard let target = inputTarget(streamID), target.displayFrame == nil, let injector else { return }
-            injector.focus(target)
-            // Read after activation: enabled states depend on the frontmost window.
+            let yieldToLocal = ServerSettings.current.withLock { $0.yieldToLocalInput }
+            // In Background mode, never steal foreground focus; still read the app's menu bar via AX.
+            if permissions.inputMode == .compatible {
+                injector.focus(target, inputMode: permissions.inputMode, yieldToLocalInput: yieldToLocal)
+            }
+            // Read after activation (or directly in Background mode): enabled states depend on the window.
             injector.run { [connection] in
                 let menus = MenuBarExtractor.menuBar(processID: target.processID)
                 connection.send(.control(.menuBar(streamID: streamID, menus: menus)))
@@ -455,13 +463,30 @@ final class ClientSession: @unchecked Sendable {
         case .pressMenuItem(let streamID, let path):
             guard permissions.permitsAction(.control) else { return }
             guard let target = inputTarget(streamID), target.displayFrame == nil, let injector else { return }
-            injector.focus(target)
+            let yieldToLocal = ServerSettings.current.withLock { $0.yieldToLocalInput }
             let recorder = operationRecorder(.key, streamID: streamID, target: target, isUnsettled: true)
-            injector.run {
-                let generation = recorder?()
-                // A menu item that is not found any more (the menu changed) did nothing: it brings no window up (G-99).
-                let didWork = MenuBarExtractor.press(processID: target.processID, path: path)
-                if let generation { OperationLedger.shared.settle(processID: target.processID, generation: generation, didWork: didWork) }
+            switch permissions.inputMode {
+            case .readOnly:
+                return
+            case .background:
+                // Layer 1A: press menu item directly through Accessibility without stealing focus.
+                injector.run {
+                    let generation = recorder?()
+                    let didWork = BackgroundInputInjector.pressMenuItem(processID: target.processID, path: path)
+                    if let generation { OperationLedger.shared.settle(processID: target.processID, generation: generation, didWork: didWork) }
+                }
+            case .compatible:
+                if yieldToLocal, injector.isLocalUserActive {
+                    Self.logger.notice("yielded remote pressMenuItem on stream \(streamID) to local Mac user")
+                    return
+                }
+                injector.focus(target, inputMode: .compatible, yieldToLocalInput: yieldToLocal)
+                injector.run {
+                    let generation = recorder?()
+                    // A menu item that is not found any more (the menu changed) did nothing: it brings no window up (G-99).
+                    let didWork = MenuBarExtractor.press(processID: target.processID, path: path)
+                    if let generation { OperationLedger.shared.settle(processID: target.processID, generation: generation, didWork: didWork) }
+                }
             }
         case .requestAppIcon(let bundleID):
             guard permissions.permitsAction(.view) else { return }
@@ -471,15 +496,27 @@ final class ClientSession: @unchecked Sendable {
             injector?.setKeyboardType(keyboardType)
         case .input(let streamID, let event):
             guard permissions.permitsAction(.control) else { return }
-            if let position = event.pointerPosition { notePointerInput(streamID, position: position) }
+            let yieldToLocal = ServerSettings.current.withLock { $0.yieldToLocalInput }
+            if permissions.inputMode == .compatible, let position = event.pointerPosition {
+                notePointerInput(streamID, position: position)
+            }
             if let target = inputTarget(streamID) {
                 var beforePosting: (@Sendable () -> Void)?
                 if let kind = UserOpenedWindowRule.operationKind(of: event),
                    let record = operationRecorder(kind, streamID: streamID, target: target) {
                     beforePosting = { _ = record() }
                 }
-                injector?.handle(event, for: target, beforePosting: beforePosting)
-            } else {
+                injector?.handle(
+                    event,
+                    for: target,
+                    inputMode: permissions.inputMode,
+                    yieldToLocalInput: yieldToLocal,
+                    beforePosting: beforePosting,
+                    onRejected: { decision, reason in
+                        Self.logger.debug("input rejected (\(decision.rawValue, privacy: .public)) on stream \(streamID): \(reason, privacy: .public)")
+                    }
+                )
+            } else if permissions.inputMode == .compatible {
                 injector?.handleReleaseWithoutStream(event)
             }
             pipelines[streamID]?.noteInput()
@@ -519,10 +556,11 @@ final class ClientSession: @unchecked Sendable {
             requestElements(streamID: streamID, requestID: requestID, query: query)
         case .performElementAction(let streamID, let requestID, let generation, let elementID, let action):
             guard permissions.permitsAction(.control) else {
-                send(.elementActionResult(requestID: requestID, succeeded: false, reason: L10n.text("This device does not have control permission.")))
+                send(.elementActionResult(requestID: requestID, error: L10n.text("This device does not have control permission.")))
                 return
             }
-            performElementAction(streamID: streamID, requestID: requestID, generation: generation, elementID: elementID, action: action)
+            performElementAction(streamID: streamID, requestID: requestID, generation: generation,
+                                 elementID: elementID, action: action, inputMode: permissions.inputMode)
         case .requestLogs(let requestID, let query):
             guard permissions.permitsAction(.view) else {
                 send(.logsFailed(requestID: requestID, reason: L10n.text("This device does not have view permission.")))
@@ -633,7 +671,8 @@ final class ClientSession: @unchecked Sendable {
                                              name: hello.deviceName)
                     }
                 }
-                Self.logger.info("hello from \(hello.deviceName, privacy: .public) \(hello.appVersion, privacy: .public)")
+                let effectiveInputMode = peerIdentity.flatMap { trustedDevices.permissions(for: $0.deviceID)?.inputMode } ?? .compatible
+                Self.logger.notice("hello from \(hello.deviceName, privacy: .public) \(hello.appVersion, privacy: .public) (inputMode=\(effectiveInputMode.rawValue, privacy: .public), yieldToLocalInput=\(settings.yieldToLocalInput, privacy: .public))")
                 isAuthenticated = true
                 onAuthenticated(id)
                 videoLimit = VideoSizeLimit(width: hello.maxVideoWidth, height: hello.maxVideoHeight)
@@ -831,9 +870,13 @@ final class ClientSession: @unchecked Sendable {
         @Sendable func save() {
             endpoint.value?.finishReceiving(transferID: offer.transferID, outcome: FileDelivery.save(urls))
         }
-        guard case .drop(let streamID, let position) = offer.purpose, let target = inputTarget(streamID), let injector,
+        guard let permissions = currentPermissions(), permissions.permitsAction(.fileTransfer) else { return save() }
+        // Drag-dropping files onto a window uses the global pointer; in Background/ReadOnly mode save directly instead of hijacking the cursor.
+        guard permissions.permitsAction(.control), permissions.inputMode == .compatible,
+              case .drop(let streamID, let position) = offer.purpose, let target = inputTarget(streamID), let injector,
               !SessionMonitor.current(includesSystemDialog: false).isScreenLocked else { return save() }
-        injector.drop(files: urls, at: position, for: target) { didDrop in
+        let yieldToLocal = ServerSettings.current.withLock { $0.yieldToLocalInput }
+        injector.drop(files: urls, at: position, for: target, inputMode: permissions.inputMode, yieldToLocalInput: yieldToLocal) { didDrop in
             if didDrop {
                 // The app has the files where they are now (it may still be copying them): they stay in the staging folder.
                 endpoint.value?.finishReceiving(transferID: offer.transferID, outcome: .dropped)
@@ -922,8 +965,15 @@ final class ClientSession: @unchecked Sendable {
 
     private func inputTarget(_ streamID: UInt32) -> InputInjector.Target? {
         guard let window = pipelines[streamID]?.window else { return nil }
-        return InputInjector.Target(streamID: streamID, windowID: window.windowID, processID: window.processID, frameHint: window.frame,
-                                    displayFrame: window.isDisplay ? window.frame : nil)
+        return InputInjector.Target(
+            streamID: streamID,
+            windowID: window.windowID,
+            processID: window.processID,
+            frameHint: window.frame,
+            displayFrame: window.isDisplay ? window.frame : nil,
+            appIdentifier: window.bundleID ?? window.appName,
+            isElevated: window.isInputBlocked == true
+        )
     }
 
     /// Sends an error and closes the connection once the error has been handed to the network.
@@ -1319,7 +1369,7 @@ final class ClientSession: @unchecked Sendable {
     }
 
     private func performElementAction(streamID: UInt32, requestID: UInt32, generation: UInt64,
-                                      elementID: UInt32, action: ElementAction) {
+                                      elementID: UInt32, action: ElementAction, inputMode: DeviceInputMode) {
         guard SessionMonitor.current(includesSystemDialog: false).acceptsInput else {
             send(.elementActionResult(requestID: requestID, error: "The remote screen is locked or inactive"))
             return
@@ -1328,6 +1378,33 @@ final class ClientSession: @unchecked Sendable {
             send(.elementActionResult(requestID: requestID, error: "Stream is not open"))
             return
         }
+        let tier = InputIsolationPolicy.classifyAppCompatibility(
+            appIdentifier: target.appIdentifier,
+            windowClass: nil,
+            isElevated: target.isElevated
+        )
+        let yieldToLocal = ServerSettings.current.withLock { $0.yieldToLocalInput }
+        let localActive = (inputMode == .compatible && yieldToLocal) ? injector.isLocalUserActive : false
+        let decision = InputIsolationPolicy.decideInputDispatch(
+            mode: inputMode,
+            event: .semanticAction,
+            tier: tier,
+            localUserActive: localActive
+        )
+        switch decision {
+        case .rejectReadOnly:
+            send(.elementActionResult(requestID: requestID, error: L10n.text("This device does not have control permission.")))
+            return
+        case .yieldToLocalUser:
+            send(.elementActionResult(requestID: requestID, error: L10n.text("Remote input paused while the local user is active.")))
+            return
+        case .rejectUnsupportedInBackground:
+            send(.elementActionResult(requestID: requestID, error: "Semantic action is unsupported in Background mode for this app."))
+            return
+        case .executeBackgroundSemantic, .executeBackgroundTargeted, .executeCompatibleGlobal:
+            break
+        }
+
         let lookup = elementStore.lookup(
             streamID: streamID, generation: generation, elementID: elementID,
             windowID: target.windowID, isDisplay: target.displayFrame != nil, windowFrame: target.frameHint)
@@ -1339,12 +1416,22 @@ final class ClientSession: @unchecked Sendable {
         }
         let connection = connection
         let recorder = operationRecorder(.key, streamID: streamID, target: target, isUnsettled: true)
-        injector.activateAndRun(for: target) {
-            let generation = recorder?()
-            let error = ElementTreeReader.perform(action, on: axElement)
-            // A failed action did nothing: it brings no window up (G-99).
-            if let generation { OperationLedger.shared.settle(processID: target.processID, generation: generation, didWork: error == nil) }
-            connection.send(.control(.elementActionResult(requestID: requestID, error: error)))
+        if decision == .executeBackgroundSemantic {
+            // Layer 1A: run AXUIElement action directly on the input queue WITHOUT calling `activateAndRun` (zero focus steal).
+            injector.run {
+                let generation = recorder?()
+                let error = BackgroundInputInjector.performSemanticAction(action, on: axElement)
+                if let generation { OperationLedger.shared.settle(processID: target.processID, generation: generation, didWork: error == nil) }
+                connection.send(.control(.elementActionResult(requestID: requestID, error: error)))
+            }
+        } else {
+            injector.activateAndRun(for: target) {
+                let generation = recorder?()
+                let error = ElementTreeReader.perform(action, on: axElement)
+                // A failed action did nothing: it brings no window up (G-99).
+                if let generation { OperationLedger.shared.settle(processID: target.processID, generation: generation, didWork: error == nil) }
+                connection.send(.control(.elementActionResult(requestID: requestID, error: error)))
+            }
         }
     }
 

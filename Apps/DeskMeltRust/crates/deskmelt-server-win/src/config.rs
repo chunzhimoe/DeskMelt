@@ -145,6 +145,8 @@ pub struct Settings {
     /// Optional explicit UI language override (`"zh-Hans"`, `"en"`, `"ja"`, or `None` for system UI language).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
+    /// Pause remote Compatible-mode global input while the local physical user is actively typing or moving the mouse.
+    pub yield_to_local_input: bool,
 }
 
 impl Default for Settings {
@@ -174,6 +176,7 @@ impl Default for Settings {
             app_sharing_policy: AppSharingPolicy::default(),
             custom_shared_apps: Vec::new(),
             language: None,
+            yield_to_local_input: true,
         }
     }
 }

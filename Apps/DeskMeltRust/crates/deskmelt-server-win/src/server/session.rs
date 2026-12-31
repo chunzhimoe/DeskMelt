@@ -564,13 +564,14 @@ fn handle_stream_message(
             if !permissions.permits_action(DeviceAction::Control) {
                 return true;
             }
+            let yield_to_local = server.settings.read().unwrap().yield_to_local_input;
             if let (Some(position), Some(controls)) = (event_position(event), &streams.controls) {
                 controls.note_pointer_input(*stream_id, position);
             }
             if let (Some((target, focus)), Some(injector)) =
                 (table.with(*stream_id, |stream| (stream.source(), stream.focus())), &streams.injector)
             {
-                injector.input(target, focus, *stream_id, event.clone());
+                injector.input(target, focus, *stream_id, event.clone(), permissions.input_mode, yield_to_local);
             }
         }
         ControlMessage::ProbeDragOut { stream_id, drag_id, position } => {
@@ -630,12 +631,13 @@ fn handle_stream_message(
             if !permissions.permits_action(DeviceAction::Control) {
                 return true;
             }
+            let yield_to_local = server.settings.read().unwrap().yield_to_local_input;
             if let Some(controls) = &streams.controls {
                 controls.note_chosen(*stream_id);
             }
             if let (Some(target), Some(injector)) = (table.with(*stream_id, |stream| stream.focus()), &streams.injector)
             {
-                injector.focus(target, *stream_id);
+                injector.focus(target, *stream_id, permissions.input_mode, yield_to_local);
             }
         }
         ControlMessage::RequestMenuBar { stream_id } => {
@@ -652,8 +654,9 @@ fn handle_stream_message(
             if !permissions.permits_action(required) {
                 return true;
             }
+            let yield_to_local = server.settings.read().unwrap().yield_to_local_input;
             if let Some(injector) = &streams.injector {
-                injector.menu(*stream_id, path.clone(), is_press);
+                injector.menu(*stream_id, path.clone(), is_press, permissions.input_mode, yield_to_local);
             }
         }
         ControlMessage::RequestElements { stream_id, request_id, query } => {
@@ -687,9 +690,20 @@ fn handle_stream_message(
                 });
                 return true;
             }
+            let yield_to_local = server.settings.read().unwrap().yield_to_local_input;
             match (table.with(*stream_id, |stream| (stream.focus(), stream.source())), &streams.injector) {
                 (Some((focus, target)), Some(injector)) => {
-                    injector.element_action(*stream_id, *request_id, focus, target, *generation, *element_id, action.clone());
+                    injector.element_action(
+                        *stream_id,
+                        *request_id,
+                        focus,
+                        target,
+                        *generation,
+                        *element_id,
+                        action.clone(),
+                        permissions.input_mode,
+                        yield_to_local,
+                    );
                 }
                 _ => sender.send(ControlMessage::ElementActionResult {
                     request_id: *request_id,

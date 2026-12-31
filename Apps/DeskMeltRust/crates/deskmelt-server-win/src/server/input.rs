@@ -35,7 +35,11 @@ use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use dm_core::device_permissions::DeviceInputMode;
 use dm_core::elevated_control::Consent;
+use dm_core::input_isolation::{
+    AppInputSupportTier, InputDispatchDecision, decide_input_dispatch,
+};
 use dm_core::keymap::{CommandKeyMapping, KeyStroke, KeyTranslator, is_tap_key};
 use dm_core::transfer::Manifest;
 use dm_core::user_opened_window::OperationKind;
@@ -51,6 +55,9 @@ use super::outbox::Outbox;
 use super::stream::StreamTable;
 
 use crate::log;
+use crate::win::background_input::{
+    self, BackgroundInjector, BackgroundInputResult, LocalActivityDetector,
+};
 use crate::win::catalog::Source;
 use crate::win::drag_catcher::{self, Catcher};
 use crate::win::drop_source::{self, DropOutcome, PendingDrop};
@@ -87,6 +94,8 @@ enum Job {
         generation: u64,
         element_id: u32,
         action: dm_protocol::ElementAction,
+        input_mode: DeviceInputMode,
+        yield_to_local_input: bool,
     },
     InvalidateElements {
         stream_id: u32,
@@ -96,10 +105,14 @@ enum Job {
         focus: Source,
         stream_id: u32,
         event: InputEvent,
+        input_mode: DeviceInputMode,
+        yield_to_local_input: bool,
     },
     Focus {
         target: Source,
         stream_id: u32,
+        input_mode: DeviceInputMode,
+        yield_to_local_input: bool,
     },
     RequestMenuBar {
         stream_id: u32,
@@ -108,6 +121,8 @@ enum Job {
         stream_id: u32,
         path: Vec<MenuPathElement>,
         press: bool,
+        input_mode: DeviceInputMode,
+        yield_to_local_input: bool,
     },
     /// Starts (with the window) or stops following a stream's caret.
     TrackCaret {
@@ -193,6 +208,9 @@ impl Injector {
                     left_behind: Vec::new(),
                     prompt_presses: 0,
                     is_refusal_logged: false,
+                    local_activity: LocalActivityDetector::default(),
+                    last_bg_notice: None,
+                    last_yield_log: None,
                     outbox,
                 };
                 loop {
@@ -211,32 +229,108 @@ impl Injector {
                     };
                     let is_on_prompt = state.is_on_prompt();
                     match job {
-                        Ok(Job::Input { target, event, .. }) if is_on_prompt => state.inject_on_prompt(target, event),
-                        Ok(Job::Input { target, focus, stream_id, event }) => {
-                            let moves_caret = matches!(
-                                event,
-                                InputEvent::Text { .. }
-                                    | InputEvent::Key { is_down: true, .. }
-                                    | InputEvent::MouseUp { .. }
-                            );
-                            let operation = dm_core::user_opened_window::operation_kind(&event);
-                            // Recorded by `inject` right before the press goes in, once the target is in front; an
-                            // input that is dropped (off the screen, the window not in front) is not an operation.
-                            let mut note = || {
-                                if let Some(kind) = operation {
-                                    operations.note(&streams, stream_id, kind);
-                                }
-                            };
-                            let moves_pointer = event_position(&event).is_some();
-                            state.inject(target, focus, stream_id, event, &mut note);
-                            if moves_pointer {
-                                operations.server.controls.note_moved();
-                            }
-                            if moves_caret {
-                                state.schedule_caret_check(stream_id);
+                        Ok(Job::Input { target, event, input_mode, .. }) if is_on_prompt => {
+                            if input_mode == DeviceInputMode::Compatible {
+                                state.inject_on_prompt(target, event);
                             }
                         }
-                        Ok(Job::Focus { target, stream_id }) => {
+                        Ok(Job::Input { target, focus, stream_id, event, input_mode, yield_to_local_input }) => {
+                            let category = background_input::categorize_input_event(&event);
+                            let tier = match target {
+                                Source::Window(hwnd) => background_input::classify_window(window::hwnd(hwnd)),
+                                Source::Display(_) => AppInputSupportTier::CompatibleOnly,
+                            };
+                            let local_active = input_mode == DeviceInputMode::Compatible
+                                && yield_to_local_input
+                                && state.local_activity.is_local_user_active();
+                            match decide_input_dispatch(input_mode, category, tier, local_active) {
+                                InputDispatchDecision::RejectReadOnly => {}
+                                InputDispatchDecision::YieldToLocalUser => {
+                                    if state.last_yield_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+                                        state.last_yield_log = Some(Instant::now());
+                                        log!("input: {}: yielding Compatible-mode input to active local user", state.label);
+                                    }
+                                }
+                                InputDispatchDecision::RejectUnsupportedInBackground => {
+                                    // Strict zero silent degradation: NEVER fall back to global SendInput or SetForegroundWindow.
+                                    let is_discrete = matches!(
+                                        event,
+                                        InputEvent::MouseDown { .. }
+                                            | InputEvent::Key { is_down: true, is_repeat: false, .. }
+                                            | InputEvent::Text { .. }
+                                    );
+                                    if is_discrete
+                                        && state.last_bg_notice.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                                    {
+                                        state.last_bg_notice = Some(Instant::now());
+                                        log!(
+                                            "input: {}: blocked {category:?} in Background mode (tier={tier:?}); no silent downgrade",
+                                            state.label
+                                        );
+                                    }
+                                }
+                                InputDispatchDecision::ExecuteBackgroundTargeted
+                                | InputDispatchDecision::ExecuteBackgroundSemantic => {
+                                    if let Source::Window(hwnd_val) = target {
+                                        let screen_pt = event_position(&event).map(|pos| point(target, pos));
+                                        let result = BackgroundInjector::deliver(
+                                            window::hwnd(hwnd_val),
+                                            &event,
+                                            screen_pt,
+                                            &mut state.translator,
+                                        );
+                                        if let BackgroundInputResult::Unsupported(reason) = result
+                                            && state.last_bg_notice.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                                        {
+                                            state.last_bg_notice = Some(Instant::now());
+                                            log!("input: {}: background delivery unsupported: {reason}", state.label);
+                                        }
+                                    }
+                                }
+                                InputDispatchDecision::ExecuteCompatibleGlobal => {
+                                    let moves_caret = matches!(
+                                        event,
+                                        InputEvent::Text { .. }
+                                            | InputEvent::Key { is_down: true, .. }
+                                            | InputEvent::MouseUp { .. }
+                                    );
+                                    let operation = dm_core::user_opened_window::operation_kind(&event);
+                                    // Recorded by `inject` right before the press goes in, once the target is in front; an
+                                    // input that is dropped (off the screen, the window not in front) is not an operation.
+                                    let mut note = || {
+                                        if let Some(kind) = operation {
+                                            operations.note(&streams, stream_id, kind);
+                                        }
+                                    };
+                                    let moves_pointer = event_position(&event).is_some();
+                                    state.inject(target, focus, stream_id, event, &mut note);
+                                    if moves_pointer {
+                                        operations.server.controls.note_moved();
+                                    }
+                                    if moves_caret {
+                                        state.schedule_caret_check(stream_id);
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Job::Focus { target, stream_id, input_mode, yield_to_local_input }) => {
+                            if input_mode == DeviceInputMode::ReadOnly {
+                                continue;
+                            }
+                            if input_mode == DeviceInputMode::Background {
+                                // In Background mode, read the menu bar non-intrusively without switching foreground focus.
+                                let items = match target {
+                                    Source::Window(hwnd) if menu_target(&streams, stream_id) == Some(target) && accepts_menu_input() => {
+                                        menus.menu_bar(window::hwnd(hwnd))
+                                    }
+                                    _ => Vec::new(),
+                                };
+                                state.outbox.send(ControlMessage::MenuBar { stream_id, menus: items });
+                                continue;
+                            }
+                            if yield_to_local_input && state.local_activity.is_local_user_active() {
+                                continue;
+                            }
                             menus.release();
                             state.switch_to(target);
                             if let Source::Window(hwnd) = target {
@@ -263,7 +357,7 @@ impl Injector {
                             };
                             state.outbox.send(ControlMessage::MenuBar { stream_id, menus: items });
                         }
-                        Ok(Job::Menu { stream_id, path, press }) => {
+                        Ok(Job::Menu { stream_id, path, press, input_mode, yield_to_local_input }) => {
                             let target = menu_target(&streams, stream_id);
                             let mut items = Vec::new();
                             // An empty path is the client closing its menu: collapse what was opened for it, no reply.
@@ -274,24 +368,36 @@ impl Injector {
                                 let hwnd = window::hwnd(value);
                                 if accepts_menu_input() {
                                     if press {
-                                        state.switch_to(Source::Window(value));
-                                        if state.ready_for_keys(hwnd, "menu item not pressed") {
-                                            // Before the item is pressed: the window it opens may come first.
+                                        if input_mode == DeviceInputMode::ReadOnly {
+                                            continue;
+                                        }
+                                        if input_mode == DeviceInputMode::Background {
+                                            // Execute UIA menu press directly without stealing foreground focus.
                                             let noted = operations.note_unsettled(&streams, stream_id, OperationKind::Key);
                                             let did_work = menus.press(hwnd, &path);
                                             operations.settle(noted, did_work);
                                             state.schedule_caret_check(stream_id);
+                                        } else if !(yield_to_local_input && state.local_activity.is_local_user_active()) {
+                                            state.switch_to(Source::Window(value));
+                                            if state.ready_for_keys(hwnd, "menu item not pressed") {
+                                                // Before the item is pressed: the window it opens may come first.
+                                                let noted = operations.note_unsettled(&streams, stream_id, OperationKind::Key);
+                                                let did_work = menus.press(hwnd, &path);
+                                                operations.settle(noted, did_work);
+                                                state.schedule_caret_check(stream_id);
+                                            }
                                         }
                                     } else {
                                         // Reading shows nothing. Only a menu the provider lists while open (WinUI) is
                                         // opened, and only because the user has it open on the client.
                                         items = match menus.read(hwnd, &path) {
                                             Read::Items(items) => items,
-                                            Read::Hidden => {
+                                            Read::Hidden if input_mode == DeviceInputMode::Compatible => {
                                                 crate::log!("menu open (stream {stream_id}, depth {})", path.len());
                                                 state.switch_to(Source::Window(value));
                                                 if state.ready_for_keys(hwnd, "menu not opened") { menus.open(hwnd, &path) } else { Vec::new() }
                                             }
+                                            Read::Hidden => Vec::new(),
                                         };
                                     }
                                 }
@@ -331,16 +437,26 @@ impl Injector {
                             };
                             state.outbox.send(message);
                         }
-                        Ok(Job::ElementAction { stream_id, request_id, focus, target, generation, element_id, action }) => {
-                            let error = if !accepts_menu_input() {
+                        Ok(Job::ElementAction { stream_id, request_id, focus, target, generation, element_id, action, input_mode, yield_to_local_input }) => {
+                            let error = if input_mode == DeviceInputMode::ReadOnly {
+                                Some("Read-only mode forbids element actions".to_string())
+                            } else if !accepts_menu_input() {
                                 Some("The remote screen is locked or session is inactive".to_string())
+                            } else if input_mode == DeviceInputMode::Compatible
+                                && yield_to_local_input
+                                && state.local_activity.is_local_user_active()
+                            {
+                                Some("Yielded to active local user".to_string())
                             } else {
                                 match elements.lookup(stream_id, generation, element_id, target) {
                                     Ok(element) => {
                                         menus.release();
-                                        state.switch_to(focus);
-                                        if let Source::Window(hwnd) = focus {
-                                            let _ = state.bring_to_front(window::hwnd(hwnd));
+                                        // In Background mode, execute semantic UIA actions directly WITHOUT stealing foreground focus.
+                                        if input_mode == DeviceInputMode::Compatible {
+                                            state.switch_to(focus);
+                                            if let Source::Window(hwnd) = focus {
+                                                let _ = state.bring_to_front(window::hwnd(hwnd));
+                                            }
                                         }
                                         let noted = operations.note_unsettled(&streams, stream_id, OperationKind::Key);
                                         let error = crate::win::elements::perform_action(&element, &action).err();
@@ -379,13 +495,21 @@ impl Injector {
     }
 
     /// `event` for the stream showing `target`, whose keys go to `focus` (`Stream::focus`).
-    pub fn input(&self, target: Source, focus: Source, stream_id: u32, event: InputEvent) {
-        let _ = self.jobs.send(Job::Input { target, focus, stream_id, event });
+    pub fn input(
+        &self,
+        target: Source,
+        focus: Source,
+        stream_id: u32,
+        event: InputEvent,
+        input_mode: DeviceInputMode,
+        yield_to_local_input: bool,
+    ) {
+        let _ = self.jobs.send(Job::Input { target, focus, stream_id, event, input_mode, yield_to_local_input });
     }
 
     /// The client's window for `target` became key.
-    pub fn focus(&self, target: Source, stream_id: u32) {
-        let _ = self.jobs.send(Job::Focus { target, stream_id });
+    pub fn focus(&self, target: Source, stream_id: u32, input_mode: DeviceInputMode, yield_to_local_input: bool) {
+        let _ = self.jobs.send(Job::Focus { target, stream_id, input_mode, yield_to_local_input });
     }
 
     /// Reads the target window's menu bar without activating or focusing it.
@@ -393,8 +517,15 @@ impl Injector {
         let _ = self.jobs.send(Job::RequestMenuBar { stream_id });
     }
 
-    pub fn menu(&self, stream_id: u32, path: Vec<MenuPathElement>, press: bool) {
-        let _ = self.jobs.send(Job::Menu { stream_id, path, press });
+    pub fn menu(
+        &self,
+        stream_id: u32,
+        path: Vec<MenuPathElement>,
+        press: bool,
+        input_mode: DeviceInputMode,
+        yield_to_local_input: bool,
+    ) {
+        let _ = self.jobs.send(Job::Menu { stream_id, path, press, input_mode, yield_to_local_input });
     }
 
     pub fn release_all(&self) {
@@ -450,6 +581,8 @@ impl Injector {
         generation: u64,
         element_id: u32,
         action: dm_protocol::ElementAction,
+        input_mode: DeviceInputMode,
+        yield_to_local_input: bool,
     ) {
         let _ = self.jobs.send(Job::ElementAction {
             stream_id,
@@ -459,6 +592,8 @@ impl Injector {
             generation,
             element_id,
             action,
+            input_mode,
+            yield_to_local_input,
         });
     }
 
@@ -625,6 +760,9 @@ struct State {
     prompt_presses: u32,
     /// Whether the log says already that the prompt's desktop took no input.
     is_refusal_logged: bool,
+    local_activity: LocalActivityDetector,
+    last_bg_notice: Option<Instant>,
+    last_yield_log: Option<Instant>,
     outbox: Outbox,
 }
 
@@ -774,8 +912,12 @@ impl State {
         }
     }
 
-    /// Sends the events where `choose_route` decided.
-    fn send(&self, inputs: &[INPUT]) -> u32 {
+    /// Sends the events where `choose_route` decided, recording our own timestamp so `LocalActivityDetector` does not
+    /// confuse this server's `SendInput` echo with physical local user activity.
+    fn send(&mut self, inputs: &[INPUT]) -> u32 {
+        if !inputs.is_empty() {
+            self.local_activity.note_self_injected();
+        }
         match &self.elevated {
             // It logs its failures itself.
             Some(elevated) if self.route == Route::Helper => elevated.send(inputs),
@@ -937,7 +1079,7 @@ impl State {
     /// connection's press that was never released, or a release that was lost): the press would be ignored as the button is
     /// down already, and its release would end a drag from the old place (`dm_core::buttons`). Not while the drag catcher or a
     /// drop holds the left button on purpose.
-    fn release_stray_buttons(&self) {
+    fn release_stray_buttons(&mut self) {
         if self.drag_out.is_some() {
             return;
         }
