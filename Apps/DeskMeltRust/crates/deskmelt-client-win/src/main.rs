@@ -7,6 +7,8 @@ fn main() {
     eprintln!("deskmelt runs on Windows.");
 }
 
+mod shortcuts;
+
 #[cfg(windows)]
 mod add_server;
 #[cfg(windows)]

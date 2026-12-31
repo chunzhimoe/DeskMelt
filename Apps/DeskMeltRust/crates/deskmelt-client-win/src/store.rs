@@ -33,6 +33,11 @@ pub fn app_center_path() -> PathBuf {
     roaming().join("app_center.json")
 }
 
+/// Registry tracking Desktop & Start Menu `.lnk` shortcut paths created per launcher key.
+pub fn shortcuts_path() -> PathBuf {
+    roaming().join("shortcuts.txt")
+}
+
 /// The app icons kept between launches, a cache that may be deleted at any time (`history`, `dm_client_core::client_history`).
 pub fn app_icons_path() -> PathBuf {
     local().join("AppIcons")
@@ -114,6 +119,10 @@ fn save_launchers_at(launchers: &dm_client_core::app_launch::Store, path: &std::
     std::fs::rename(temporary, path)
 }
 
+pub fn find_launcher_key(server_id: &str, bundle_id: &str) -> Option<uuid::Uuid> {
+    load_launchers().find_by_app(server_id, bundle_id).map(|target| target.key)
+}
+
 pub fn register_launcher(server_id: &str, bundle_id: &str, name: &str) -> Option<uuid::Uuid> {
     let saved = dm_client_core::saved_servers::SavedServerStore::load(&servers_path());
     if !saved.servers().iter().any(|server| server.id() == server_id) { return None; }
@@ -128,8 +137,14 @@ pub fn register_launcher(server_id: &str, bundle_id: &str, name: &str) -> Option
 
 pub fn forget_launchers(server_id: &str) {
     let mut launchers = load_launchers();
+    let removed_keys: Vec<uuid::Uuid> = launchers
+        .clone()
+        .forget(server_id);
     match forget_launchers_at(&mut launchers, &roaming().join("app-launchers.json"), &local().join("LauncherIcons"), server_id) {
-        Ok(errors) => for error in errors { dm_win::log!("cannot remove forgotten app icon: {error}"); },
+        Ok(errors) => {
+            crate::shortcuts::remove_shortcuts_for_keys(&removed_keys);
+            for error in errors { dm_win::log!("cannot remove forgotten app icon: {error}"); }
+        }
         Err(error) => dm_win::log!("cannot forget launchers: {error}"),
     }
 }

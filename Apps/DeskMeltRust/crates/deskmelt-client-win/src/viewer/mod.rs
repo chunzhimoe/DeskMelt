@@ -6,6 +6,10 @@
 //! Everything here runs on the UI thread. The windows are found by their `HWND` (the window procedure) or by the key the
 //! connection numbered them with.
 
+pub fn encode_launcher_ico(png: &[u8]) -> Option<Vec<u8>> {
+    cursor::ico(png)
+}
+
 mod cursor;
 mod remote_pointer;
 mod drop;

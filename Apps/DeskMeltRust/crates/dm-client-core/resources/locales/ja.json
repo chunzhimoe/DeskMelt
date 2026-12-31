@@ -419,6 +419,15 @@
   "Connect to a remote device and enable apps in its App Sharing settings.": "リモートデバイスに接続し、アプリ共有設定でアプリを有効にしてください。",
   "Add to Favorites": "お気に入りに追加",
   "Remove from Favorites": "お気に入りから削除",
+  "Create Desktop Shortcut": "デスクトップにショートカットを作成",
+  "Create Start Menu Shortcut": "スタートメニューにショートカットを作成",
+  "Remove Shortcuts": "ショートカットを削除",
+  "Shortcut Created": "ショートカットを作成しました",
+  "Could Not Open App": "アプリを開けませんでした",
   "Quit Remote App": "リモートアプリを終了",
-  "Quit {app} on {server}? Unsaved changes on the remote machine may be lost.": "{server} 上の {app} を終了しますか？リモートマシン上の未保存の変更が失われる可能性があります。"
+  "Quit {app} on {server}? Unsaved changes on the remote machine may be lost.": "{server} 上の {app} を終了しますか？リモートマシン上の未保存の変更が失われる可能性があります。",
+  "No saved credentials for {server}. Open DeskMelt to reconnect and authorize this device.": "{server} の保存済み認証情報がありません。DeskMelt を開いて再接続し、このデバイスを承認してください。",
+  "Could not connect to {server} to open {app}: {reason}": "{app} を開くために {server} に接続できませんでした: {reason}",
+  "Could not launch {app} on {server}: {reason}": "{server} 上で {app} を起動できませんでした: {reason}",
+  "Timed out waiting for {app} on {server}. Verify the remote device is online and the app is shared.": "{server} 上の {app} の待機がタイムアウトしました。リモートデバイスがオンラインであり、アプリが共有されていることを確認してください。"
 }

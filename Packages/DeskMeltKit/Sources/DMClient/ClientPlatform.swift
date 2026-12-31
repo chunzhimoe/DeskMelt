@@ -34,6 +34,8 @@ public protocol ClientPlatform: AnyObject {
     /// A user app launch has presented this window. Desktop platforms can activate it now, without
     /// bringing their server list forward while authentication or launch was still in progress.
     func didPresentAppLaunch(_ session: any RemoteWindowSession)
+    /// Presents a clear, actionable native error when a background/silent local launcher fails (e.g. offline, unauthorized, timed out).
+    func presentLaunchError(title: String, message: String)
     /// The icon of a remote app whose windows are shown here (the Mac shows it in the Dock); nil if the server has none.
     func appIconReceived(_ png: Data?, bundleID: String, hostKey: String)
     /// A notification that appeared on the server, with the PNG icon of the app it came from when the server has one.
@@ -46,6 +48,7 @@ extension ClientPlatform {
     public var drawsRemotePointer: Bool { false }
     public func appIconReceived(_ png: Data?, bundleID: String, hostKey: String) {}
     public func didPresentAppLaunch(_ session: any RemoteWindowSession) {}
+    public func presentLaunchError(title: String, message: String) {}
     public func showRemoteNotification(_ notification: RemoteNotification, icon: Data?, hostKey: String, serverName: String) {
         RemoteNotificationPresenter.shared.post(notification, icon: icon, hostKey: hostKey, serverName: serverName)
     }

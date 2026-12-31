@@ -19,6 +19,7 @@ struct DeskMeltClientApp: App {
         let identity = DeviceIdentity.loadOrCreate(account: "client")
         let manager = ConnectionManager(platform: MacClientPlatform(), iconCache: AppIconCache(),
                                         deviceIdentity: identity, requireEncryption: true)
+        manager.launcherBridge = LocalLauncherManager.shared
         _manager = State(initialValue: manager)
         PairingLinkPrompt.shared.manager = manager
         DockProxyManager.shared.start(manager: manager)
@@ -37,12 +38,17 @@ struct DeskMeltClientApp: App {
             }
             .environment(\.allowsMainScreenHints, !RemoteWindowHint.isSuppressed && !OnboardingCenter.shared.isWelcomeShown)
             .environment(\.romanInputOnly, macRomanInputOnly)
+            .environment(\.localLauncherBridge, LocalLauncherManager.shared)
             .frame(minWidth: 640, minHeight: 420)
             .background { ClientMenuActions(settings: manager.settings) }
         }
         .defaultSize(width: 920, height: 620)
         .commands {
             CommandGroup(after: .appInfo) { CheckForUpdatesButton() }
+        }
+        // Background tray mode: keeps the client ready for Spotlight/Dock local app launchers even when MainView is closed.
+        MenuBarExtra("EasyApp", systemImage: "rectangle.on.rectangle") {
+            ClientMenuBarMenu(manager: manager)
         }
         Window(L10n.text("Welcome to DeskMelt"), id: "welcome") {
             WelcomeWindowContent(settings: manager.settings)
@@ -94,6 +100,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         DockProxyManager.shared.commands.showServers()
         return false
+    }
+
+    /// Keeps EasyApp running in the menu bar when the user closes the App Center window so local launchers stay instant.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+}
+
+private struct ClientMenuBarMenu: View {
+    let manager: ConnectionManager
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
+
+    var body: some View {
+        Button(L10n.text("Open App Center")) {
+            openWindow(id: "hosts")
+            NSApp.activate()
+        }
+        let favorites = manager.appCenter.items(from: manager).filter(\.isFavorite)
+        if !favorites.isEmpty {
+            Divider()
+            Menu(L10n.text("Favorites")) {
+                ForEach(favorites) { item in
+                    Button("\(item.name) (\(item.serverName))") {
+                        manager.launchApp(serverKey: item.serverKey, appId: item.appId)
+                    }
+                }
+            }
+        }
+        Divider()
+        Button(L10n.text("Settings…")) {
+            openSettings()
+            NSApp.activate()
+        }
+        Button(L10n.text("Quit")) {
+            NSApp.terminate(nil)
+        }
     }
 }
 

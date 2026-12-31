@@ -210,6 +210,18 @@ public final class HostConnection: Identifiable {
     /// Only unsent launcher requests; never replay a launch after a transport failure.
     @ObservationIgnored private var pendingAppLaunches: [String] = []
     @ObservationIgnored private var appLaunchWindowIDs: Set<UInt32> = []
+    /// Completion callbacks for silent local launcher invocations (keyed by lowercased bundle ID).
+    @ObservationIgnored private var silentLaunchCallbacks: [String: [@MainActor (Result<Void, SilentLaunchError>) -> Void]] = [:]
+
+    public struct SilentLaunchError: Error, Sendable, Equatable {
+        public let message: String
+        public init(_ message: String) { self.message = message }
+    }
+
+    /// Raw PNG bytes for a cached/fetched remote app icon (used when building local Spotlight/Dock launchers).
+    public func iconPNG(for bundleID: String) -> Data? {
+        iconPNGs[bundleID]
+    }
 
     public var displayName: String { serverName ?? host }
 
@@ -459,7 +471,13 @@ public final class HostConnection: Identifiable {
                 send(.setWindowMinimized(streamID: session.streamID, isMinimized: false))
             }
             session.present()
-            if isAppLaunch { platform.didPresentAppLaunch(session) }
+            if isAppLaunch {
+                platform.didPresentAppLaunch(session)
+                if let bundleID = historyWindowInfo[session.streamID]?.bundleID
+                    ?? windows.first(where: { $0.windowID == windowID })?.bundleID {
+                    finishSilentLaunch(bundleID: bundleID, result: .success(()))
+                }
+            }
             if session.parentStreamID == nil, let info = historyWindowInfo[session.streamID] { recordPresentedWindow(info) }
             return
         }
@@ -476,22 +494,53 @@ public final class HostConnection: Identifiable {
     }
 
     /// Opens a saved launcher when authentication finishes, coalescing repeated local requests.
-    public func requestLaunch(bundleID: String) {
-        guard !bundleID.isEmpty, !isDisconnecting else { return }
+    /// If an authorized window for `bundleID` is already listed on a connected server, attaches directly to it.
+    public func requestLaunch(bundleID: String, completion: (@MainActor (Result<Void, SilentLaunchError>) -> Void)? = nil) {
+        guard !bundleID.isEmpty, !isDisconnecting else {
+            completion?(.failure(SilentLaunchError(L10n.text("The connection is closing."))))
+            return
+        }
+        let key = bundleID.lowercased()
+        if let completion {
+            silentLaunchCallbacks[key, default: []].append(completion)
+        }
         switch state {
         case .connected:
-            launch(bundleID: bundleID)
+            if let existing = windows.first(where: { !$0.isDisplay && $0.bundleID?.lowercased() == key }) {
+                appLaunchWindowIDs.insert(existing.windowID)
+                open(windowID: existing.windowID, isMinimized: existing.isMinimized == true)
+            } else {
+                launch(bundleID: bundleID)
+            }
         case .connecting, .reconnecting:
             if !pendingAppLaunches.contains(bundleID) { pendingAppLaunches.append(bundleID) }
-        case .closed, .failed:
-            break
+        case .closed:
+            finishSilentLaunch(bundleID: bundleID, result: .failure(SilentLaunchError(L10n.text("The connection is closed."))))
+        case .failed(let reason):
+            finishSilentLaunch(bundleID: bundleID, result: .failure(SilentLaunchError(reason)))
+        }
+    }
+
+    private func finishSilentLaunch(bundleID: String, result: Result<Void, SilentLaunchError>) {
+        let key = bundleID.lowercased()
+        guard let callbacks = silentLaunchCallbacks.removeValue(forKey: key) else { return }
+        for callback in callbacks { callback(result) }
+    }
+
+    private func failAllSilentLaunches(reason: String) {
+        let all = silentLaunchCallbacks
+        silentLaunchCallbacks.removeAll()
+        for callbacks in all.values {
+            for callback in callbacks { callback(.failure(SilentLaunchError(reason))) }
         }
     }
 
     private func launch(bundleID: String) {
         guard state == .connected, !launchingApps.contains(bundleID) else { return }
         guard supports(.appLaunch) else {
-            lastError = L10n.text("This server does not support opening apps.")
+            let reason = L10n.text("This server does not support opening apps.")
+            lastError = reason
+            finishSilentLaunch(bundleID: bundleID, result: .failure(SilentLaunchError(reason)))
             return
         }
         launchingApps.insert(bundleID)
@@ -770,11 +819,15 @@ public final class HostConnection: Identifiable {
             closeAllWindows()
             controlsOnlyEnded()
         case .fail:
+            let message = reason ?? L10n.text("Could not connect to the remote server.")
             state = reason.map(State.failed) ?? .closed
+            failAllSilentLaunches(reason: message)
             closeAllWindows()
             controlsOnlyEnded()
         case .giveUp:
-            state = .failed(L10n.text("Could not reconnect."))
+            let message = L10n.text("Could not reconnect.")
+            state = .failed(message)
+            failAllSilentLaunches(reason: message)
             closeAllWindows()
             controlsOnlyEnded()
         case .retry(let attempt, let delay):
@@ -924,6 +977,7 @@ public final class HostConnection: Identifiable {
             appLaunchWindowIDs.removeAll()
             launchingApps.removeAll()
             pendingOpenWindowIDs.removeAll()
+            failAllSilentLaunches(reason: text)
             follow { $0.failed() }
         case .appList(let list):
             apps = list
@@ -952,7 +1006,9 @@ public final class HostConnection: Identifiable {
                 open(windowID: windowID)
             } else {
                 let name = apps.first { $0.bundleID == bundleID }?.name ?? bundleID
-                lastError = L10n.text("\(name) has no window to show.")
+                let reason = L10n.text("\(name) has no window to show.")
+                lastError = reason
+                finishSilentLaunch(bundleID: bundleID, result: .failure(SilentLaunchError(reason)))
             }
         case .windowList(let list):
             windows = list
@@ -989,6 +1045,9 @@ public final class HostConnection: Identifiable {
             }
             if appLaunchWindowIDs.remove(started.window.windowID) != nil, let session = windowSessions[started.streamID] {
                 platform.didPresentAppLaunch(session)
+                if let bundleID = started.window.bundleID {
+                    finishSilentLaunch(bundleID: bundleID, result: .success(()))
+                }
             }
             if wasRequested && started.parentStreamID == nil, controls == nil, windowSessions[started.streamID]?.isOpen == true {
                 recordPresentedWindow(started.window)

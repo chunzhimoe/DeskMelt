@@ -15,6 +15,8 @@ extension EnvironmentValues {
     /// Whether something covers the main screen (the iPad's stage). Its search field is then disabled: hidden under the stage it
     /// still took the focus from the stage's text field when the software keyboard's Tab key looked for the next field (I-20).
     @Entry public var isMainScreenCovered = false
+    /// Platform bridge for creating, revealing, and removing standalone local `.app` launchers in `~/Applications/EasyApp/`.
+    @Entry public var localLauncherBridge: (any LocalLauncherBridge)?
 }
 
 /// The client's main window: servers in the sidebar (saved ones and computers on the tailnet), the selected server's
@@ -465,8 +467,10 @@ private struct AppCenterGridView: View {
     @Binding var searchText: String
     let addServer: () -> Void
 
+    @Environment(\.localLauncherBridge) private var launcherBridge
     @State private var selectedCategory = "all"
     @State private var pendingQuitItem: AppCenterItem?
+    @State private var launcherError: String?
 
     private static let categories = ["all", "design", "office", "dev", "browser", "media", "utility", "other"]
 
@@ -503,8 +507,13 @@ private struct AppCenterGridView: View {
                             HStack(spacing: 12) {
                                 ForEach(favorites) { item in
                                     AppCenterTile(item: item, icon: icon(for: item),
+                                                  hasLocalLauncher: isLauncherInstalled(for: item),
+                                                  supportsLocalLauncher: launcherBridge != nil,
                                                   onLaunch: { manager.launchApp(serverKey: item.serverKey, appId: item.appId) },
                                                   onToggleFavorite: { manager.appCenter.toggleFavorite(serverKey: item.serverKey, appId: item.appId) },
+                                                  onCreateLauncher: { createLauncher(for: item) },
+                                                  onRevealLauncher: { launcherBridge?.revealLauncher(serverKey: item.serverKey, appId: item.appId) },
+                                                  onRemoveLauncher: { launcherBridge?.removeLauncher(serverKey: item.serverKey, appId: item.appId) },
                                                   onStopViewing: { stopViewing(item) },
                                                   onRequestQuit: { pendingQuitItem = item })
                                 }
@@ -531,8 +540,13 @@ private struct AppCenterGridView: View {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 200), spacing: 16)], spacing: 16) {
                         ForEach(shown) { item in
                             AppCenterTile(item: item, icon: icon(for: item),
+                                          hasLocalLauncher: isLauncherInstalled(for: item),
+                                          supportsLocalLauncher: launcherBridge != nil,
                                           onLaunch: { manager.launchApp(serverKey: item.serverKey, appId: item.appId) },
                                           onToggleFavorite: { manager.appCenter.toggleFavorite(serverKey: item.serverKey, appId: item.appId) },
+                                          onCreateLauncher: { createLauncher(for: item) },
+                                          onRevealLauncher: { launcherBridge?.revealLauncher(serverKey: item.serverKey, appId: item.appId) },
+                                          onRemoveLauncher: { launcherBridge?.removeLauncher(serverKey: item.serverKey, appId: item.appId) },
                                           onStopViewing: { stopViewing(item) },
                                           onRequestQuit: { pendingQuitItem = item })
                         }
@@ -554,6 +568,33 @@ private struct AppCenterGridView: View {
             }
         } message: { item in
             Text(L10n.text("This will quit \(item.name) on \(item.serverName). Unsaved work on the remote machine may be lost."))
+        }
+        .alert(
+            L10n.text("Could Not Create Local Launcher"),
+            isPresented: Binding(get: { launcherError != nil }, set: { if !$0 { launcherError = nil } })
+        ) {
+            Button(L10n.text("OK")) { launcherError = nil }
+        } message: {
+            Text(launcherError ?? "")
+        }
+    }
+
+    private func isLauncherInstalled(for item: AppCenterItem) -> Bool {
+        guard let launcherBridge else { return false }
+        _ = launcherBridge.changeRevision
+        return launcherBridge.isLauncherInstalled(serverKey: item.serverKey, appId: item.appId)
+    }
+
+    private func createLauncher(for item: AppCenterItem) {
+        guard let launcherBridge,
+              let target = manager.launchers.register(serverID: item.serverKey, bundleID: item.appId, name: item.name)
+        else { return }
+        let iconPNG = manager.connection(hostKey: item.serverKey)?.iconPNG(for: item.appId)
+        Task {
+            let result = await launcherBridge.installLauncher(for: item, launchTarget: target, iconPNG: iconPNG)
+            if case .failure(let error) = result {
+                launcherError = error.localizedDescription
+            }
         }
     }
 
@@ -595,8 +636,13 @@ private struct AppCenterGridView: View {
 private struct AppCenterTile: View {
     let item: AppCenterItem
     let icon: CGImage?
+    let hasLocalLauncher: Bool
+    let supportsLocalLauncher: Bool
     let onLaunch: () -> Void
     let onToggleFavorite: () -> Void
+    let onCreateLauncher: () -> Void
+    let onRevealLauncher: () -> Void
+    let onRemoveLauncher: () -> Void
     let onStopViewing: () -> Void
     let onRequestQuit: () -> Void
     @State private var isHovered = false
@@ -660,6 +706,15 @@ private struct AppCenterTile: View {
         .contextMenu {
             Button(L10n.text("Launch"), action: onLaunch)
             Button(item.isFavorite ? L10n.text("Remove from Favorites") : L10n.text("Add to Favorites"), action: onToggleFavorite)
+            if supportsLocalLauncher {
+                Divider()
+                if hasLocalLauncher {
+                    Button(L10n.text("Reveal Local Launcher"), action: onRevealLauncher)
+                    Button(L10n.text("Remove Local Launcher"), role: .destructive, action: onRemoveLauncher)
+                } else {
+                    Button(L10n.text("Create Local App Launcher"), action: onCreateLauncher)
+                }
+            }
             if item.isRunning {
                 Divider()
                 Button(L10n.text("Stop Viewing"), action: onStopViewing)

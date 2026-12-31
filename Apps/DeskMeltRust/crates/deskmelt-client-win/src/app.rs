@@ -15,6 +15,7 @@ use std::time::Instant;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use dm_client_core::app_center::AppCenterStore;
+use dm_client_core::app_launch::{SilentLaunch, SilentLaunchAction, SilentLaunchFailure, SilentLaunchTracker};
 use dm_client_core::connection::{ClientIdentity, HostConnection, Output, State, WindowEvent};
 use dm_client_core::driver::{Driver, DriverConfig, DriverEvent, Handle, SecureClientConfig};
 use dm_client_core::main_view::LockKind;
@@ -55,6 +56,8 @@ const DISCOVERY_RETRY_TIMER: usize = 3;
 const LAUNCH_RETRY_TIMER: usize = 4;
 /// Rebuilds the views whose changes waited (W-111, `RefreshThrottle`).
 const REFRESH_TIMER: usize = 5;
+/// Polls pending silent `--launch-app` requests for timeout (15s).
+const LAUNCH_TIMEOUT_TIMER: usize = 6;
 
 const UPDATES: dm_win::updater::App = dm_win::updater::App {
     name: "DeskMelt",
@@ -180,6 +183,8 @@ struct App {
     settings: ClientSettings,
     saved: SavedServerStore,
     app_center: AppCenterStore,
+    silent_launches: SilentLaunchTracker,
+    started_at: Instant,
     device_identity: dm_core::device_identity::DeviceIdentity,
     language: Language,
     keyboard_is_japanese: bool,
@@ -280,6 +285,8 @@ pub fn run() -> i32 {
         settings,
         saved,
         app_center,
+        silent_launches: SilentLaunchTracker::default(),
+        started_at: Instant::now(),
         device_identity,
         language,
         keyboard_is_japanese: store::keyboard_is_japanese(),
@@ -302,7 +309,8 @@ pub fn run() -> i32 {
         let code = app.arguments.code.clone();
         app.connect_with(id, code);
     }
-    let show_main = !has_command_line_server;
+    // Cold start via `--launch-app <uuid>` runs silently in the background without popping up the management window.
+    let show_main = !has_command_line_server && launch_key.is_none();
     APP.with(|slot| *slot.borrow_mut() = Some(app));
     if show_main {
         main_window::create(language, store::is_dark_theme());
@@ -675,6 +683,94 @@ pub fn confirm_and_quit_app(owner: HWND, id: u32, bundle_id: String, app_name: &
     };
     if choice == IDYES {
         quit_app(id, bundle_id);
+    }
+}
+
+/// Whether Desktop or Start Menu native `.lnk` shortcuts currently exist for `(id, bundle_id)`.
+pub fn has_shortcuts_for_app(id: u32, bundle_id: &str) -> bool {
+    let host_key = APP.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|app| app.servers.iter().find(|s| s.id == id))
+            .map(|s| format!("{}:{}", s.view.host, s.view.port))
+    });
+    let Some(host_key) = host_key else { return false };
+    store::find_launcher_key(&host_key, bundle_id).is_some_and(crate::shortcuts::has_any_shortcut)
+}
+
+fn prepare_shortcut_target(id: u32, bundle_id: &str) -> Option<(uuid::Uuid, String, String, Option<Vec<u8>>)> {
+    let (host_key, server_name, app_name, icon_png) = APP.with(|slot| {
+        let slot = slot.borrow();
+        let app = slot.as_ref()?;
+        let server = app.servers.iter().find(|s| s.id == id)?;
+        let host_key = format!("{}:{}", server.view.host, server.view.port);
+        let server_name = server.view.display_name().to_string();
+        let app_name = server
+            .view
+            .apps
+            .iter()
+            .find(|a| a.bundle_id == bundle_id)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| bundle_id.to_string());
+        let icon = server
+            .view
+            .icons
+            .get(bundle_id)
+            .cloned()
+            .or_else(|| history().load_icons(&host_key).remove(bundle_id).map(|icon| icon.png));
+        Some((host_key, server_name, app_name, icon))
+    })?;
+    let key = store::register_launcher(&host_key, bundle_id, &app_name)?;
+    Some((key, app_name, server_name, icon_png))
+}
+
+pub fn create_desktop_shortcut_for_app(owner: HWND, id: u32, bundle_id: &str) {
+    let Some((key, app_name, server_name, icon_png)) = prepare_shortcut_target(id, bundle_id) else {
+        dm_win::log!("cannot register launcher for desktop shortcut ({id}, {bundle_id})");
+        return;
+    };
+    match crate::shortcuts::create_desktop_shortcut(key, &app_name, &server_name, icon_png.as_deref()) {
+        Ok(path) => dm_win::log!("created desktop shortcut: {}", path.display()),
+        Err(error) => {
+            dm_win::log!("failed to create desktop shortcut: {error}");
+            let msg = HSTRING::from(error);
+            let title = HSTRING::from(dm_client_core::main_view::pick(store::language(), dm_client_core::main_view::CREATE_DESKTOP_SHORTCUT));
+            unsafe {
+                MessageBoxW(Some(owner), PCWSTR(msg.as_ptr()), PCWSTR(title.as_ptr()), windows::Win32::UI::WindowsAndMessaging::MB_OK | windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR);
+            }
+        }
+    }
+}
+
+pub fn create_start_menu_shortcut_for_app(owner: HWND, id: u32, bundle_id: &str) {
+    let Some((key, app_name, server_name, icon_png)) = prepare_shortcut_target(id, bundle_id) else {
+        dm_win::log!("cannot register launcher for Start Menu shortcut ({id}, {bundle_id})");
+        return;
+    };
+    match crate::shortcuts::create_start_menu_shortcut(key, &app_name, &server_name, icon_png.as_deref()) {
+        Ok(path) => dm_win::log!("created Start Menu shortcut: {}", path.display()),
+        Err(error) => {
+            dm_win::log!("failed to create Start Menu shortcut: {error}");
+            let msg = HSTRING::from(error);
+            let title = HSTRING::from(dm_client_core::main_view::pick(store::language(), dm_client_core::main_view::CREATE_START_MENU_SHORTCUT));
+            unsafe {
+                MessageBoxW(Some(owner), PCWSTR(msg.as_ptr()), PCWSTR(title.as_ptr()), windows::Win32::UI::WindowsAndMessaging::MB_OK | windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR);
+            }
+        }
+    }
+}
+
+pub fn remove_shortcuts_for_app(id: u32, bundle_id: &str) {
+    let host_key = APP.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|app| app.servers.iter().find(|s| s.id == id))
+            .map(|s| format!("{}:{}", s.view.host, s.view.port))
+    });
+    if let Some(host_key) = host_key
+        && let Some(key) = store::find_launcher_key(&host_key, bundle_id)
+    {
+        crate::shortcuts::remove_shortcuts(key);
     }
 }
 
@@ -1188,13 +1284,16 @@ fn drain_discovery(window: HWND) {
     }
 }
 
-/// The program ends when the main window is gone (or never was) and so is every viewer.
+/// The program ends when the main window is gone (or never was), no silent launch is in progress, and no viewer is open.
 pub fn quit_if_finished() {
     let finished = APP.with(|slot| {
         let slot = slot.borrow();
         let Some(app) = slot.as_ref() else { return false };
         let main_gone = !main_window::exists();
-        main_gone && viewer::count() == 0 && (app.had_windows || app.arguments.host.is_none())
+        main_gone
+            && viewer::count() == 0
+            && !app.silent_launches.has_pending()
+            && (app.had_windows || app.arguments.host.is_none())
     });
     if finished {
         unsafe { PostQuitMessage(0) };
@@ -1243,6 +1342,10 @@ unsafe extern "system" fn event_window_proc(window: HWND, message: u32, wparam: 
             refresh_due(window);
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == LAUNCH_TIMEOUT_TIMER => {
+            poll_silent_launch_timeouts(window);
+            LRESULT(0)
+        }
         WM_QUIT_FOR_UPDATE => {
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
@@ -1281,45 +1384,204 @@ fn launch_text(sentence: dm_client_core::localized::Text) -> String {
     sentence.get(store::language()).to_string()
 }
 
-fn show_launch_error(message: &str) {
-    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-    unsafe { MessageBoxW(None, &windows::core::HSTRING::from(message), w!("DeskMelt"), MB_ICONERROR | MB_OK); }
+fn show_launch_error_titled(title: &str, message: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(message),
+            &HSTRING::from(title),
+            MB_ICONERROR | MB_OK,
+        );
+    }
 }
 
-fn prepare_list_for_app_launch() {
-    if main_window::exists() { publish(); } else { show_servers(); }
+fn show_launch_error(message: &str) {
+    show_launch_error_titled("DeskMelt", message);
+}
+
+fn sync_launch_timeout_timer() {
+    let pending = APP.with(|slot| slot.borrow().as_ref().is_some_and(|app| app.silent_launches.has_pending()));
+    let window = events_window();
+    if window.is_invalid() {
+        return;
+    }
+    unsafe {
+        if pending {
+            SetTimer(Some(window), LAUNCH_TIMEOUT_TIMER, 1000, None);
+        } else {
+            let _ = KillTimer(Some(window), LAUNCH_TIMEOUT_TIMER);
+        }
+    }
+}
+
+fn poll_silent_launch_timeouts(window: HWND) {
+    if APP.with(|slot| slot.try_borrow_mut().is_err()) {
+        return;
+    }
+    let actions = APP.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(app) = slot.as_mut() else { return Vec::new() };
+        let now_ms = app.started_at.elapsed().as_millis() as u64;
+        app.silent_launches.poll_timeouts(now_ms)
+    });
+    if !actions.is_empty() {
+        execute_silent_launch_actions(actions);
+    }
+    let still_pending = APP.with(|slot| slot.borrow().as_ref().is_some_and(|app| app.silent_launches.has_pending()));
+    if !still_pending {
+        let _ = unsafe { KillTimer(Some(window), LAUNCH_TIMEOUT_TIMER) };
+    }
+}
+
+fn execute_silent_launch_actions(actions: Vec<SilentLaunchAction>) {
+    let mut should_check_quit = false;
+    for action in actions {
+        match action {
+            SilentLaunchAction::AttachExistingWindow { server_id, window_id } => {
+                let window = APP.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .and_then(|app| app.servers.iter().find(|s| s.id == server_id))
+                        .and_then(|s| s.view.windows.iter().find(|w| w.window_id == window_id).cloned())
+                });
+                if let Some(window) = window {
+                    open_window(server_id, window);
+                }
+            }
+            SilentLaunchAction::SendLaunch { server_id, bundle_id } => {
+                with_handle(server_id, move |handle| {
+                    handle.call(move |connection| {
+                        connection.request_launch(&bundle_id);
+                        connection.reconnect_now();
+                    });
+                });
+            }
+            SilentLaunchAction::Complete { .. } => {}
+            SilentLaunchAction::Fail { app_name, server_name, failure, .. } => {
+                let language = store::language();
+                let title = dm_client_core::main_view::pick(language, dm_client_core::main_view::LAUNCH_FAILED_TITLE);
+                let message = dm_client_core::main_view::silent_launch_error_message(
+                    language,
+                    &app_name,
+                    &server_name,
+                    &failure,
+                );
+                show_launch_error_titled(title, &message);
+                should_check_quit = true;
+            }
+        }
+    }
+    sync_launch_timeout_timer();
+    if should_check_quit {
+        quit_if_finished();
+    }
 }
 
 fn launch_saved_app(key: uuid::Uuid) {
-    let target = store::load_launchers().target(key).cloned();
-    let Some(target) = target else {
-        prepare_list_for_app_launch();
-        show_launch_error(&launch_text(dm_client_core::localized::Text("This app shortcut is no longer available. Open the remote app and pin it again.")));
+    let language = store::language();
+    let title = dm_client_core::main_view::pick(language, dm_client_core::main_view::LAUNCH_FAILED_TITLE);
+    let Some(target) = store::load_launchers().target(key).cloned() else {
+        let msg = dm_client_core::main_view::silent_launch_error_message(
+            language,
+            "",
+            "",
+            &SilentLaunchFailure::ShortcutNotFound,
+        );
+        show_launch_error_titled(title, &msg);
+        quit_if_finished();
         return;
     };
-    let result = APP.with(|slot| {
+
+    enum PrepResult {
+        Ready { actions: Vec<SilentLaunchAction>, reconnect_id: Option<u32> },
+        Fail { server_name: String, failure: SilentLaunchFailure },
+    }
+
+    let prep = APP.with(|slot| {
         let mut slot = slot.borrow_mut();
-        let app = slot.as_mut()?;
-        let saved = app.saved.servers().iter().find(|server| server.id() == target.server_id).cloned()?;
+        let Some(app) = slot.as_mut() else {
+            return PrepResult::Fail { server_name: target.server_id.clone(), failure: SilentLaunchFailure::ServerNotSaved };
+        };
+        let Some(saved) = app.saved.servers().iter().find(|server| server.id() == target.server_id).cloned() else {
+            return PrepResult::Fail { server_name: target.server_id.clone(), failure: SilentLaunchFailure::ServerNotSaved };
+        };
+        let server_name = saved.display_name().to_string();
         let id = app.entry_for(&saved.host, saved.port);
-        app.selected = Some(id);
-        app.connect_with(id, None);
-        let handle = app.servers.iter().find(|server| server.id == id).and_then(|server| server.handle.clone());
-        if handle.is_some() {
-            history().record_app(&target.server_id, &target.bundle_id);
+        let already_connected = app
+            .servers
+            .iter()
+            .find(|s| s.id == id)
+            .is_some_and(|s| s.view.is_connected());
+        if !already_connected && !app.saved.has_pairing_code(&CredentialCodes, &saved.host, saved.port) {
+            return PrepResult::Fail { server_name, failure: SilentLaunchFailure::MissingCredentials };
         }
-        Some(handle)
+
+        let now_ms = app.started_at.elapsed().as_millis() as u64;
+        app.silent_launches.start(SilentLaunch::new(
+            key,
+            id,
+            target.server_id.clone(),
+            server_name.clone(),
+            target.bundle_id.clone(),
+            target.name.clone(),
+            now_ms,
+        ));
+        history().record_app(&target.server_id, &target.bundle_id);
+        app.app_center.record_launch(&target.server_id, &target.bundle_id);
+        if let Err(error) = app.app_center.save(&store::app_center_path()) {
+            dm_win::log!("cannot save app center state: {error}");
+        }
+
+        if already_connected {
+            let existing: Vec<(u32, Option<String>)> = app
+                .servers
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.view.windows.iter().map(|w| (w.window_id, w.bundle_id.clone())).collect())
+                .unwrap_or_default();
+            let refs: Vec<(u32, Option<&str>)> = existing.iter().map(|(wid, bid)| (*wid, bid.as_deref())).collect();
+            let actions = app.silent_launches.on_connected(id, &refs);
+            return PrepResult::Ready { actions, reconnect_id: None };
+        }
+
+        app.connect_with(id, None);
+        let connect_error = app
+            .servers
+            .iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.view.error.clone());
+        if let Some(reason) = connect_error {
+            let actions = app.silent_launches.on_connection_failed(id, &reason);
+            return PrepResult::Ready { actions, reconnect_id: None };
+        }
+        PrepResult::Ready { actions: Vec::new(), reconnect_id: Some(id) }
     });
-    // Keep an existing list in the background; create one only when it does not exist.
-    main_window::select_server_detail();
-    prepare_list_for_app_launch();
-    match result {
-        Some(Some(handle)) => handle.call(move |connection| {
-            connection.request_launch(&target.bundle_id);
-            connection.reconnect_now();
-        }),
-        Some(None) => {} // connect_with put the missing-code/connection error in this server's view.
-        None => show_launch_error(&launch_text(dm_client_core::localized::Text("This shortcut's server is no longer saved. Add the server and pin the app again."))),
+
+    if main_window::exists() {
+        publish();
+    }
+
+    match prep {
+        PrepResult::Fail { server_name, failure } => {
+            let msg = dm_client_core::main_view::silent_launch_error_message(
+                language,
+                &target.name,
+                &server_name,
+                &failure,
+            );
+            show_launch_error_titled(title, &msg);
+            quit_if_finished();
+        }
+        PrepResult::Ready { actions, reconnect_id } => {
+            if let Some(id) = reconnect_id {
+                with_handle(id, |handle| handle.call(|connection| connection.reconnect_now()));
+            }
+            sync_launch_timeout_timer();
+            if !actions.is_empty() {
+                execute_silent_launch_actions(actions);
+            }
+        }
     }
 }
 
@@ -1343,17 +1605,22 @@ fn drain_events(window: HWND) {
 }
 
 fn handle_event(connection: u32, event: DriverEvent) {
-    let changed = APP.with(|slot| {
+    let (changed, silent_actions) = APP.with(|slot| {
         let mut slot = slot.borrow_mut();
-        let Some(app) = slot.as_mut() else { return false };
+        let Some(app) = slot.as_mut() else { return (false, Vec::new()) };
         match event {
             DriverEvent::Output(output) => {
                 let history_changed = matches!(&output, Output::WindowHistorySession(_) | Output::WindowPresented { .. } | Output::RecordServer(_));
-                app.output(connection, output);
-                history_changed
+                let actions = app.output(connection, output);
+                (history_changed, actions)
             }
             DriverEvent::State(state) => {
                 dm_win::log!("connection {connection}: {state:?}");
+                let failure_reason = match &state {
+                    State::Failed(reason) => Some(reason.clone()),
+                    State::Closed => Some("Connection closed".to_string()),
+                    _ => None,
+                };
                 let ended = matches!(state, State::Failed(_) | State::Closed);
                 if let Some(server) = app.servers.iter_mut().find(|server| server.id == connection) {
                     server.view.state = state;
@@ -1361,23 +1628,27 @@ fn handle_event(connection: u32, event: DriverEvent) {
                 if ended {
                     app.connection_ended(connection);
                 }
-                true
+                let actions = failure_reason
+                    .map(|reason| app.silent_launches.on_connection_failed(connection, &reason))
+                    .unwrap_or_default();
+                (true, actions)
             }
             DriverEvent::Changed => match app.refresh_throttle.changed(connection, Instant::now()) {
                 Refresh::Now => {
                     app.refresh_view(connection);
                     app.open_requested_window(connection);
-                    true
+                    let actions = app.collect_silent_launch_actions(connection);
+                    (true, actions)
                 }
                 Refresh::After(wait) => {
                     schedule_refresh(wait);
-                    false
+                    (false, Vec::new())
                 }
-                Refresh::Waiting => false,
+                Refresh::Waiting => (false, Vec::new()),
             },
             DriverEvent::Log(line) => {
                 dm_win::log!("{line}");
-                false
+                (false, Vec::new())
             }
             DriverEvent::PeerVerified { server_device_id, server_public_key_hex, server_fingerprint } => {
                 if let Some(server) = app.servers.iter().find(|server| server.id == connection) {
@@ -1388,13 +1659,16 @@ fn handle_event(connection: u32, event: DriverEvent) {
                         dm_win::log!("cannot save pinned server identity: {error}");
                     }
                 }
-                false
+                (false, Vec::new())
             }
-            DriverEvent::Video(_) | DriverEvent::Audio(_) => false,
+            DriverEvent::Video(_) | DriverEvent::Audio(_) => (false, Vec::new()),
         }
     });
     if changed {
         publish();
+    }
+    if !silent_actions.is_empty() {
+        execute_silent_launch_actions(silent_actions);
     }
 }
 
@@ -1415,21 +1689,26 @@ fn refresh_due(window: HWND) {
         }
         return;
     }
-    let changed = APP.with(|slot| {
+    let (changed, silent_actions) = APP.with(|slot| {
         let mut slot = slot.borrow_mut();
-        let Some(app) = slot.as_mut() else { return false };
+        let Some(app) = slot.as_mut() else { return (false, Vec::new()) };
         let (connections, next) = app.refresh_throttle.due(Instant::now());
+        let mut actions = Vec::new();
         for &connection in &connections {
             app.refresh_view(connection);
             app.open_requested_window(connection);
+            actions.extend(app.collect_silent_launch_actions(connection));
         }
         if let Some(wait) = next {
             schedule_refresh(wait);
         }
-        !connections.is_empty()
+        (!connections.is_empty(), actions)
     });
     if changed {
         publish();
+    }
+    if !silent_actions.is_empty() {
+        execute_silent_launch_actions(silent_actions);
     }
 }
 
@@ -1669,7 +1948,31 @@ impl App {
     }
 
 
-    fn output(&mut self, connection: u32, output: Output) {
+    /// Advances any pending silent `--launch-app` requests once `connection` is connected or reports an error.
+    fn collect_silent_launch_actions(&mut self, connection: u32) -> Vec<SilentLaunchAction> {
+        if !self.silent_launches.has_pending() {
+            return Vec::new();
+        }
+        let Some(server) = self.servers.iter().find(|s| s.id == connection) else {
+            return Vec::new();
+        };
+        let mut actions = Vec::new();
+        if server.view.is_connected() && !server.view.is_loading_windows {
+            let existing: Vec<(u32, Option<&str>)> = server
+                .view
+                .windows
+                .iter()
+                .map(|w| (w.window_id, w.bundle_id.as_deref()))
+                .collect();
+            actions.extend(self.silent_launches.on_connected(connection, &existing));
+        }
+        if let Some(err) = server.view.error.as_deref() {
+            actions.extend(self.silent_launches.on_launch_error(connection, err));
+        }
+        actions
+    }
+
+    fn output(&mut self, connection: u32, output: Output) -> Vec<SilentLaunchAction> {
         let handle = self.servers.iter().find(|server| server.id == connection).and_then(|server| server.handle.clone());
         // Commands to the windows (closing them above all) are carried out also when the connection is gone: its end is
         // reported before the closes it causes, and `connection_ended` has taken the handle by then.
@@ -1677,16 +1980,26 @@ impl App {
             if let Some(viewer) = viewer::find(connection, key) {
                 viewer.apply(command);
             }
-            return;
+            return Vec::new();
         }
-        let Some(handle) = handle else { return };
+        let Some(handle) = handle else { return Vec::new() };
         match output {
             Output::OpenWindow(open) => {
                 let key = open.key;
+                let window_id = open.started.window.window_id;
+                let started_bundle_id = open.started.window.bundle_id.clone();
                 match viewer::create(&open, &self.context(connection, handle.clone())) {
                     Ok(_) => {
                         self.had_windows = true;
                         dm_win::log!("window {key} of connection {connection} opened for stream {}{}", open.started.stream_id, open.parent.map_or(String::new(), |parent| format!(" (a dialog of window {parent})")));
+                        let bundle_id = started_bundle_id.or_else(|| {
+                            self.servers
+                                .iter()
+                                .find(|s| s.id == connection)
+                                .and_then(|s| s.view.windows.iter().find(|w| w.window_id == window_id))
+                                .and_then(|w| w.bundle_id.clone())
+                        });
+                        return self.silent_launches.on_window_opened(connection, bundle_id.as_deref());
                     }
                     Err(error) => {
                         dm_win::log!("cannot open a window for stream {}: {error}", open.started.stream_id);
@@ -1711,8 +2024,9 @@ impl App {
                         server.view.server_instance_id, window_id, process_id);
                     self.share_window_history();
                     if let Some(window) = server.view.windows.iter().find(|w| w.window_id == window_id) {
-                        if let Some(bundle_id) = &window.bundle_id {
-                            history().record_app(&host_key, bundle_id);
+                        if let Some(bundle_id) = window.bundle_id.clone() {
+                            history().record_app(&host_key, &bundle_id);
+                            return self.silent_launches.on_window_opened(connection, Some(&bundle_id));
                         }
                     }
                 }
@@ -1754,6 +2068,7 @@ impl App {
             // The connection has asked for the window itself (G-100); it shows like any window that opens.
             | Output::WindowOpenedByInput { .. } => {}
         }
+        Vec::new()
     }
 
     /// The window asked for on the command line, once the list has it.

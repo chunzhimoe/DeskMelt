@@ -150,21 +150,18 @@ final class DockProxyManager {
     }
 
     private func openLauncher(key: UUID) {
-        guard let manager, hasCommands else {
+        guard let manager else {
             if !pendingLaunchKeys.contains(key) { pendingLaunchKeys.append(key) }
-            // The main view may have been closed since it installed these actions. Reopen it,
-            // but leave the launch queued until its new view has appeared.
-            if self.manager != nil { commands.showServers() }
             return
         }
-        // Existing lists stay behind the remote app. Only the not-ready branch above opens a list.
+        // Silent launch (Section 8.3): run directly without popping up the management MainView window.
         manager.launchSavedApp(key: key)
     }
 
     func mainViewDidDisappear() { hasCommands = false }
 
     private func flushLaunchRequests() {
-        guard manager != nil, hasCommands else { return }
+        guard manager != nil else { return }
         let keys = pendingLaunchKeys
         pendingLaunchKeys.removeAll()
         for key in keys { openLauncher(key: key) }

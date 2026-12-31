@@ -140,13 +140,27 @@ final class BootstrapDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func finish(error: Error?) {
-        if error != nil {
+        if let error {
             let alert = NSAlert()
-            let japanese = Locale.preferredLanguages.first?.hasPrefix("ja") == true
-            alert.messageText = japanese ? "アプリを開けませんでした" : "Could Not Open App"
-            alert.informativeText = japanese
-                ? "DeskMeltを開き、対象アプリを固定し直してください。"
-                : "Open DeskMelt, then open the remote app and pin it again."
+            alert.alertStyle = .warning
+            let preferred = Locale.preferredLanguages.first?.lowercased() ?? "en"
+            let isMissingClient = (error as? CocoaError)?.code == .fileNoSuchFile
+            if preferred.hasPrefix("zh") {
+                alert.messageText = "无法打开远程应用"
+                alert.informativeText = isMissingClient
+                    ? "未找到 EasyApp / DeskMelt 客户端，请先安装或打开客户端后再试。"
+                    : "请打开 EasyApp / DeskMelt 客户端，确认远程设备在线后重新创建该应用的本地启动器。"
+            } else if preferred.hasPrefix("ja") {
+                alert.messageText = "アプリを開けませんでした"
+                alert.informativeText = isMissingClient
+                    ? "DeskMelt アプリが見つかりません。インストールして起動してからもう一度お試しください。"
+                    : "DeskMelt を開き、リモート機器がオンラインであることを確認してランチャーを作り直してください。"
+            } else {
+                alert.messageText = "Could Not Open Remote App"
+                alert.informativeText = isMissingClient
+                    ? "EasyApp / DeskMelt client was not found. Install or open the client app, then try again."
+                    : "Open EasyApp / DeskMelt, verify the remote device is online, and recreate this local launcher if needed."
+            }
             NSApp.activate()
             alert.runModal()
         }

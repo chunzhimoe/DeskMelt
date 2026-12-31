@@ -2991,7 +2991,7 @@ fn show_window_menu(window: HWND, id: u32, window_id: u32, lparam: LPARAM) {
     }
 }
 
-/// An app's tile: open it, favorite/unfavorite it, stop viewing open windows, or quit it (with confirmation) while it runs.
+/// An app's tile: open it, favorite/unfavorite it, stop viewing open windows, create/remove native shortcuts, or quit it (with confirmation) while it runs.
 fn show_app_menu(window: HWND, id: u32, bundle_id: &str, lparam: LPARAM) {
     let Some((app_name, is_running, has_open_windows)) = view_of(id, |view| {
         let app = view.apps.iter().find(|app| app.bundle_id == bundle_id)?;
@@ -2999,10 +2999,14 @@ fn show_app_menu(window: HWND, id: u32, bundle_id: &str, lparam: LPARAM) {
         Some((app.name.clone(), app.is_running, has_open))
     }).flatten() else { return };
     let is_favorite = app::is_favorite_app(id, bundle_id);
-    match pop_up(window, lparam, &main_view::app_center_menu(is_running, is_favorite, has_open_windows, &app_name, language())) {
+    let has_shortcuts = app::has_shortcuts_for_app(id, bundle_id);
+    match pop_up(window, lparam, &main_view::app_center_menu(is_running, is_favorite, has_open_windows, has_shortcuts, &app_name, language())) {
         Some(AppCommand::Open) => app::launch_app(id, bundle_id.to_string()),
         Some(AppCommand::ToggleFavorite) => app::toggle_favorite_app(id, bundle_id),
         Some(AppCommand::StopViewing) => app::stop_viewing_app(id, bundle_id),
+        Some(AppCommand::CreateDesktopShortcut) => app::create_desktop_shortcut_for_app(window, id, bundle_id),
+        Some(AppCommand::CreateStartMenuShortcut) => app::create_start_menu_shortcut_for_app(window, id, bundle_id),
+        Some(AppCommand::RemoveShortcuts) => app::remove_shortcuts_for_app(id, bundle_id),
         Some(AppCommand::Quit) => app::confirm_and_quit_app(window, id, bundle_id.to_string(), &app_name),
         None => {}
     }

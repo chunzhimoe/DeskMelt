@@ -15,6 +15,10 @@ public final class ConnectionManager {
     public let launchers: AppLaunchStore
     /// Unified cross-device App Center store (favorites, recent launches, custom order).
     public let appCenter: AppCenterStore
+    /// Optional platform bridge for creating and cleaning up local Spotlight/Dock `.app` launchers.
+    @ObservationIgnored public weak var launcherBridge: (any LocalLauncherBridge)?
+    /// Timeout for silent local-launcher invocations before surfacing an actionable error.
+    @ObservationIgnored public var silentLaunchTimeout: Duration = .seconds(15)
     /// The app icons kept between launches (G-46); nil keeps none, as in tests that must not write to the user's caches.
     public let iconCache: AppIconCache?
     /// Main views follow this request even when the same server is selected repeatedly.
@@ -91,7 +95,7 @@ public final class ConnectionManager {
         connections.removeAll { $0.id == connection.id }
     }
 
-    /// Disconnects (if connected) and forgets the saved server and its pairing code.
+    /// Disconnects (if connected) and forgets the saved server, its pairing code, and any installed local launchers.
     public func forget(_ server: SavedServer) {
         if let connection = connection(host: server.host, port: server.port) { remove(connection) }
         windowListHistory.forget(hostKey: server.id)
@@ -99,6 +103,7 @@ public final class ConnectionManager {
         appCenter.forget(serverKey: server.id)
         settings.widgetSelection.forget(hostKey: server.id)
         iconCache?.forget(hostKey: server.id)
+        launcherBridge?.removeAllLaunchers(forServerKey: server.id)
         launchers.forget(serverID: server.id)
         servers.forget(server)
     }
@@ -120,28 +125,56 @@ public final class ConnectionManager {
         }
     }
 
-    /// A pinned proxy may start this client; only a currently saved server can be launched.
+    /// A local launcher may start or signal this client silently without popping up the management window.
+    /// Auto-connects using saved encrypted credentials, attaches to an existing window or launches the app,
+    /// and presents a clear native error alert if offline, unauthorized, or timed out.
     public func launchSavedApp(key: UUID) {
         launchError = nil
         launchServerID = nil
         defer { launchRequestID = UUID() }
+        let title = L10n.text("Could Not Open App")
         guard let target = launchers.target(key: key) else {
-            launchError = L10n.text("This app shortcut is no longer available. Open the remote app and pin it again.")
+            let msg = L10n.text("This app shortcut is no longer available. Open the remote app and recreate its local launcher.")
+            launchError = msg
+            platform.presentLaunchError(title: title, message: msg)
             return
         }
         launchServerID = target.serverID
         guard let server = servers.servers.first(where: { $0.id == target.serverID }) else {
-            launchError = L10n.text("This shortcut's server is no longer saved. Add the server and pin the app again.")
+            let msg = L10n.text("This shortcut's server is no longer saved. Add the server and recreate the local launcher.")
+            launchError = msg
+            platform.presentLaunchError(title: title, message: msg)
             return
         }
         let existing = connection(hostKey: server.id)
         let canReuse = existing.map { !Self.isDown($0.state) } ?? false
         guard canReuse || servers.hasPairingCode(host: server.host, port: server.port) else {
-            launchError = L10n.text("Enter this server's pairing code in Add Server, then open the app again.")
+            let msg = L10n.text("Enter this server's pairing code in Add Server, then open the app again.")
+            launchError = msg
+            platform.presentLaunchError(title: title, message: msg)
             return
         }
+        appCenter.recordLaunch(serverKey: server.id, appId: target.bundleID)
         let connection = connect(host: server.host, port: server.port)
-        connection.requestLaunch(bundleID: target.bundleID)
+        var didComplete = false
+        let timeout = silentLaunchTimeout
+        let timeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: timeout)
+            guard let self, !Task.isCancelled, !didComplete else { return }
+            didComplete = true
+            let msg = L10n.text("Timed out launching \(target.name) on \(server.displayName). Check that the remote device is online and reachable.")
+            self.launchError = msg
+            self.platform.presentLaunchError(title: title, message: msg)
+        }
+        connection.requestLaunch(bundleID: target.bundleID) { [weak self] result in
+            guard !didComplete else { return }
+            didComplete = true
+            timeoutTask.cancel()
+            if case .failure(let error) = result, let self {
+                self.launchError = error.message
+                self.platform.presentLaunchError(title: title, message: error.message)
+            }
+        }
         connection.reconnectNow()
     }
 
