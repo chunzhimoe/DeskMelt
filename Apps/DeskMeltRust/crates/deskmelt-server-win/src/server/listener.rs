@@ -51,9 +51,12 @@ pub fn listen(server: Arc<Server>) -> std::io::Result<()> {
             let Ok(peer) = stream.peer_addr() else { continue };
             let settings = server.settings.read().unwrap().clone();
             if !server.authorizer.is_address_allowed(peer.ip(), &settings) {
+                let policy = server.authorizer.policy_for(&settings);
                 log!(
-                    "refused {peer}: not permitted by network policy ({})",
-                    settings.network_access_mode
+                    "refused {peer}: not permitted by network policy (mode={}, allowed_cidrs={:?}, dynamic_cidrs={:?})",
+                    settings.network_access_mode,
+                    policy.allowed_cidrs,
+                    policy.dynamic_easytier_cidrs
                 );
                 continue;
             }

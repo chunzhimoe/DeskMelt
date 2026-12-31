@@ -238,6 +238,26 @@ pub fn default_easytier_cidrs() -> [Cidr; 2] {
     ]
 }
 
+/// Validates a local interface IPv4 address + prefix length and returns a clamped private CIDR (`/16`..=`/32`).
+///
+/// Accepts strictly RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) and CGNAT (`100.64.0.0/10`);
+/// rejects loopback (`127.0.0.0/8`), link-local (`169.254.0.0/16`), benchmark (`198.18.0.0/15`), unspecified,
+/// multicast, broadcast, and all public internet IPs.
+pub fn private_interface_cidr(ip: Ipv4Addr, prefix_len: u8) -> Option<Cidr> {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() || ip.is_multicast() || ip.is_broadcast() {
+        return None;
+    }
+    let [a, b, ..] = ip.octets();
+    let is_rfc1918_or_cgnat = a == 10
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 100 && (b & 0xC0) == 64);
+    if !is_rfc1918_or_cgnat {
+        return None;
+    }
+    Cidr::v4(ip, prefix_len.clamp(16, 32))
+}
+
 /// Returns whether `ip` (already unmapped) is in RFC1918, CGNAT (`100.64.0.0/10`), IPv6 ULA (`fc00::/7`),
 /// or IPv6 link-local (`fe80::/10`). Public internet IPs always return `false`.
 pub fn is_private_lan_ip(ip: IpAddr) -> bool {
@@ -560,5 +580,45 @@ mod tests {
         assert!(!strict.is_allowed(ip("192.168.99.6")));
         assert!(!strict.is_allowed(ip("10.126.126.2")));
         assert!(!strict.is_allowed(ip("8.8.8.8")));
+    }
+
+    #[test]
+    fn private_interface_cidr_accepts_private_subnets_and_rejects_public_and_special() {
+        assert_eq!(
+            private_interface_cidr(Ipv4Addr::new(10, 42, 0, 94), 24),
+            Some(Cidr::parse("10.42.0.0/24").unwrap())
+        );
+        assert_eq!(
+            private_interface_cidr(Ipv4Addr::new(192, 168, 66, 2), 24),
+            Some(Cidr::parse("192.168.66.0/24").unwrap())
+        );
+        assert_eq!(
+            private_interface_cidr(Ipv4Addr::new(192, 168, 100, 1), 24),
+            Some(Cidr::parse("192.168.100.0/24").unwrap())
+        );
+        assert_eq!(
+            private_interface_cidr(Ipv4Addr::new(172, 20, 10, 5), 24),
+            Some(Cidr::parse("172.20.10.0/24").unwrap())
+        );
+        // Prefix shorter than /16 is clamped to /16 so a broad mask never over-exposes.
+        assert_eq!(
+            private_interface_cidr(Ipv4Addr::new(100, 64, 5, 9), 10),
+            Some(Cidr::parse("100.64.0.0/16").unwrap())
+        );
+        assert_eq!(
+            private_interface_cidr(Ipv4Addr::new(10, 144, 144, 7), 32),
+            Some(Cidr::parse("10.144.144.7/32").unwrap())
+        );
+        for (addr, prefix) in [
+            (Ipv4Addr::new(8, 8, 8, 8), 24),
+            (Ipv4Addr::new(1, 1, 1, 1), 24),
+            (Ipv4Addr::new(127, 0, 0, 1), 8),
+            (Ipv4Addr::new(169, 254, 1, 2), 16),
+            (Ipv4Addr::new(198, 18, 0, 1), 15),
+            (Ipv4Addr::new(0, 0, 0, 0), 0),
+            (Ipv4Addr::new(224, 0, 0, 1), 24),
+        ] {
+            assert_eq!(private_interface_cidr(addr, prefix), None, "must reject {addr}/{prefix}");
+        }
     }
 }

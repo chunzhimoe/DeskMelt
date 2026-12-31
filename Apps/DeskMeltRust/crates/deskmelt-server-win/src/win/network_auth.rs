@@ -7,7 +7,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dm_core::network_policy::{Cidr, NetworkAccessMode, NetworkPolicy};
+use dm_core::network_policy::{Cidr, NetworkAccessMode, NetworkPolicy, default_easytier_cidrs};
 
 use crate::config::Settings;
 use crate::localization::text;
@@ -74,9 +74,24 @@ impl NetworkAuthorizer {
             .clone()
     }
 
-    /// Builds the active `NetworkPolicy` from `settings` and the cached dynamic EasyTier CIDRs.
+    /// Builds the active `NetworkPolicy` from `settings`, cached `easytier-cli` CIDRs, and (in `EasyTier` mode)
+    /// fast in-process active private interface CIDRs so `easytier-gui` Normal Mode (no `easytier-cli` / Ring RPC)
+    /// works seamlessly without opening public internet IPs. `Tailscale` and `Custom` modes remain strictly gated.
     pub fn policy_for(&self, settings: &Settings) -> NetworkPolicy {
-        settings.network_policy(self.cached_easytier_cidrs())
+        let mut dynamic = self.cached_easytier_cidrs();
+        if settings.network_access_mode == NetworkAccessMode::EasyTier {
+            for cidr in default_easytier_cidrs() {
+                if !dynamic.contains(&cidr) {
+                    dynamic.push(cidr);
+                }
+            }
+            for cidr in dm_win::easytier::active_private_interface_cidrs() {
+                if !dynamic.contains(&cidr) {
+                    dynamic.push(cidr);
+                }
+            }
+        }
+        settings.network_policy(dynamic)
     }
 
     /// Accept-time IP gate called by `server/listener.rs`.

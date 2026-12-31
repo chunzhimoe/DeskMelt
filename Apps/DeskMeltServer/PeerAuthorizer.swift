@@ -21,10 +21,33 @@ actor PeerAuthorizer {
     private var refreshTask: Task<[CIDRPrefix], Never>?
 
     /// Synchronous accept-time IP policy check (never spawns subprocesses).
+    /// In `.easytier` mode, falls back to fast in-process `getifaddrs` private interface subnets on cache miss
+    /// so custom EasyTier GUI subnets work immediately without `easytier-cli` (and even if EasyTier starts late).
     nonisolated func isAddressAllowed(_ endpoint: NWEndpoint) -> Bool {
         let settings = ServerSettings.current.withLock { $0 }
         let dynamicCidrs = Self.cachedEasyTierCidrs.withLock { $0 }
-        return settings.networkPolicy(dynamicEasyTierCidrs: dynamicCidrs).isAllowed(endpoint)
+        if settings.networkPolicy(dynamicEasyTierCidrs: dynamicCidrs).isAllowed(endpoint) {
+            return true
+        }
+        guard settings.networkAccessMode == .easytier else {
+            return false
+        }
+        let refreshed = Self.mergeEasyTierDynamicCidrs(cliCidrs: dynamicCidrs)
+        Self.cachedEasyTierCidrs.withLock { $0 = refreshed }
+        return settings.networkPolicy(dynamicEasyTierCidrs: refreshed).isAllowed(endpoint)
+    }
+
+    /// Merges CLI-discovered EasyTier CIDRs with default EasyTier ranges and active local private interface CIDRs.
+    /// Public internet IPs are never included (`LocalNetworkAddress.activePrivateInterfaceCidrs` enforces RFC1918/CGNAT only).
+    private nonisolated static func mergeEasyTierDynamicCidrs(cliCidrs: [CIDRPrefix]) -> [CIDRPrefix] {
+        var seen = Set<CIDRPrefix>()
+        var merged: [CIDRPrefix] = []
+        for cidr in cliCidrs + NetworkPolicy.defaultEasyTierCidrs + LocalNetworkAddress.activePrivateInterfaceCidrs() {
+            if seen.insert(cidr).inserted {
+                merged.append(cidr)
+            }
+        }
+        return merged
     }
 
     /// Triggers a best-effort refresh of active EasyTier subnets (non-fatal if `easytier-cli` is absent or stopped).
@@ -54,13 +77,14 @@ actor PeerAuthorizer {
             return cidrs
         }
         refreshTask = task
-        let cidrs = await task.value
+        let cliCidrs = await task.value
+        let cidrs = Self.mergeEasyTierDynamicCidrs(cliCidrs: cliCidrs)
         refreshTask = nil
         lastEasyTierRefresh = Date()
         Self.cachedEasyTierCidrs.withLock { $0 = cidrs }
         if !cidrs.isEmpty {
             let summary = cidrs.map(\.description).joined(separator: ", ")
-            Self.logger.info("detected EasyTier subnets: \(summary, privacy: .public)")
+            Self.logger.info("active EasyTier/private subnets: \(summary, privacy: .public)")
         }
         return cidrs
     }

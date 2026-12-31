@@ -203,6 +203,7 @@ enum LocalNetworkAddress {
     struct InterfaceAddress: Sendable, Equatable {
         var name: String
         var ipv4: String
+        var cidr: CIDRPrefix?
     }
 
     static func localPrivateIPv4Addresses() -> [InterfaceAddress] {
@@ -228,18 +229,75 @@ enum LocalNetworkAddress {
             var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
             guard let ptr = inet_ntop(AF_INET, &sin.sin_addr, &buffer, socklen_t(INET_ADDRSTRLEN)) else { continue }
             let ip = String(cString: ptr)
-            // Exclude link-local 169.254.x.x and public internet IPs.
-            guard NetworkPolicy.isPrivateLanAddress(ip), !NetworkPolicy.isLoopback(ip), !ip.hasPrefix("169.254.") else { continue }
-            results.append(InterfaceAddress(name: name, ipv4: ip))
+            guard isAllowedPrivateIPv4(ip) else { continue }
+
+            var maskBytes: [UInt8] = [255, 255, 255, 0]
+            if let maskAddr = current.pointee.ifa_netmask,
+               maskAddr.pointee.sa_family == UInt8(AF_INET)
+            {
+                var maskSin = sockaddr_in()
+                memcpy(&maskSin, maskAddr, MemoryLayout<sockaddr_in>.size)
+                maskBytes = withUnsafeBytes(of: &maskSin.sin_addr) { Array($0) }
+            }
+            let cidr = privateInterfaceCidr(ipv4: ip, netmaskBytes: maskBytes)
+            results.append(InterfaceAddress(name: name, ipv4: ip, cidr: cidr))
         }
         return results
     }
 
-    /// Best fallback private IPv4: prioritizes EasyTier-like `utun*` (non-Tailscale CGNAT) over physical `en*` NICs.
+    /// Computes a safe private CIDR for a local IPv4 interface, clamping prefix length to `[16, 32]`.
+    /// Rejects loopback, link-local (`169.254.0.0/16`), benchmark (`198.18.0.0/15`), and all public internet IPs.
+    static func privateInterfaceCidr(ipv4: String, netmaskBytes: [UInt8]) -> CIDRPrefix? {
+        guard isAllowedPrivateIPv4(ipv4), netmaskBytes.count == 4 else { return nil }
+        var bits = 0
+        for byte in netmaskBytes {
+            if byte == 0xFF {
+                bits += 8
+            } else {
+                var shifted = byte
+                while (shifted & 0x80) != 0 {
+                    bits += 1
+                    shifted <<= 1
+                }
+                break
+            }
+        }
+        let clampedPrefix = bits == 0 ? 24 : min(max(bits, 16), 32)
+        return CIDRPrefix("\(ipv4)/\(clampedPrefix)")
+    }
+
+    /// Active non-loopback private IPv4 interface subnets on this Mac (RFC1918 + CGNAT, never public IPs).
+    static func activePrivateInterfaceCidrs() -> [CIDRPrefix] {
+        var seen = Set<CIDRPrefix>()
+        var cidrs: [CIDRPrefix] = []
+        for entry in localPrivateIPv4Addresses() {
+            if let cidr = entry.cidr, seen.insert(cidr).inserted {
+                cidrs.append(cidr)
+            }
+        }
+        return cidrs
+    }
+
+    /// Strictly RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) and CGNAT (`100.64.0.0/10`),
+    /// explicitly excluding loopback, link-local (`169.254.0.0/16`), benchmark (`198.18.0.0/15`), and public IPs.
+    static func isAllowedPrivateIPv4(_ ip: String) -> Bool {
+        guard NetworkPolicy.isPrivateLanAddress(ip),
+              !NetworkPolicy.isLoopback(ip),
+              !ip.hasPrefix("169.254."),
+              !ip.hasPrefix("198.18."),
+              !ip.hasPrefix("198.19.")
+        else { return false }
+        return true
+    }
+
+    /// Best fallback private IPv4: prioritizes EasyTier-like `utun*`/`feth*` (non-Tailscale) over physical `en*` NICs.
     static func preferredPrivateIPv4() -> InterfaceAddress? {
         let all = localPrivateIPv4Addresses()
         if let utunNonTailscale = all.first(where: { $0.name.hasPrefix("utun") && !NetworkPolicy.isTailscaleAddress($0.ipv4) }) {
             return utunNonTailscale
+        }
+        if let fethNonTailscale = all.first(where: { $0.name.hasPrefix("feth") && !NetworkPolicy.isTailscaleAddress($0.ipv4) }) {
+            return fethNonTailscale
         }
         if let physical = all.first(where: { $0.name.hasPrefix("en") }) {
             return physical

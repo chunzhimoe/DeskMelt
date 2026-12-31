@@ -104,14 +104,15 @@ final class ServerListener: @unchecked Sendable {
     }
 
     private func accept(_ connection: NWConnection) {
+        let settings = ServerSettings.current.withLock { $0 }
         guard PeerAuthorizer.shared.isAddressAllowed(connection.endpoint) else {
-            Self.logger.notice("rejected connection from \(String(describing: connection.endpoint), privacy: .public)")
+            let peer = RemoteAddressPolicy.address(of: connection.endpoint) ?? String(describing: connection.endpoint)
+            Self.logger.notice("rejected connection from \(peer, privacy: .public) (mode=\(settings.networkAccessMode.rawValue, privacy: .public))")
             // An inbound connection that was never started is not closed by cancel() alone.
             connection.start(queue: queue)
             connection.cancel()
             return
         }
-        let settings = ServerSettings.current.withLock { $0 }
         let allowPlaintextFallback = !settings.requireEncryption
             || (settings.allowLegacyPlaintextOnTailscale && RemoteAddressPolicy.isAllowed(connection.endpoint))
         let security = TransportSecurity.serverAutoDetect(identity: identity, allowPlaintextFallback: allowPlaintextFallback)

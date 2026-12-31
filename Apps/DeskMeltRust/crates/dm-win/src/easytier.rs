@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use dm_core::easytier::{EasyTierNodeInfo, EasyTierStatus};
-use dm_core::network_policy::is_private_lan_ip;
+use dm_core::network_policy::{Cidr, is_private_lan_ip, private_interface_cidr};
 
 use crate::tailscale;
 
@@ -201,6 +201,72 @@ pub fn probe_status(configured_cli: Option<&str>, configured_portal: Option<&str
         Err(RunError::NotInstalled) => ProbeStatus::NotInstalled,
         Err(_) => ProbeStatus::NotRunning,
     }
+}
+
+/// Fast, in-process enumeration of active non-loopback private IPv4 interface CIDRs via Win32 `GetAdaptersAddresses`.
+///
+/// Used as a fallback in `EasyTier` mode when `easytier-cli.exe` is unavailable (e.g. `easytier-gui` Normal Mode
+/// running with in-process Ring RPC) or when EasyTier starts after `deskmelt-server.exe`. Public internet IPs,
+/// loopback, link-local (`169.254.0.0/16`), and benchmark (`198.18.0.0/15`) ranges are strictly rejected.
+pub fn active_private_interface_cidrs() -> Vec<Cidr> {
+    use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses,
+        IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size: u32 = 16 * 1024;
+    let mut buf = vec![0u8; size as usize];
+
+    for _ in 0..2 {
+        let status = unsafe {
+            GetAdaptersAddresses(
+                u32::from(AF_INET.0),
+                flags,
+                None,
+                Some(buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+                &mut size,
+            )
+        };
+        if status == ERROR_BUFFER_OVERFLOW.0 {
+            buf.resize(size as usize, 0);
+            continue;
+        }
+        if status != NO_ERROR.0 {
+            return Vec::new();
+        }
+
+        let mut cidrs = Vec::new();
+        let mut adapter_ptr = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        while !adapter_ptr.is_null() {
+            let adapter = unsafe { &*adapter_ptr };
+            if adapter.OperStatus == IfOperStatusUp {
+                let mut unicast_ptr = adapter.FirstUnicastAddress;
+                while !unicast_ptr.is_null() {
+                    let unicast = unsafe { &*unicast_ptr };
+                    let sockaddr = unicast.Address.lpSockaddr;
+                    if !sockaddr.is_null() && unsafe { (*sockaddr).sa_family } == AF_INET {
+                        let sin = unsafe { &*sockaddr.cast::<SOCKADDR_IN>() };
+                        let b = unsafe { sin.sin_addr.S_un.S_un_b };
+                        let ip = Ipv4Addr::new(b.s_b1, b.s_b2, b.s_b3, b.s_b4);
+                        if let Some(cidr) = private_interface_cidr(ip, unicast.OnLinkPrefixLength)
+                            && !cidrs.contains(&cidr)
+                        {
+                            cidrs.push(cidr);
+                        }
+                    }
+                    unicast_ptr = unicast.Next;
+                }
+            }
+            adapter_ptr = adapter.Next;
+        }
+        return cidrs;
+    }
+
+    Vec::new()
 }
 
 /// Best-effort local private IPv4 address fallback via OS routing table (sends zero packets).

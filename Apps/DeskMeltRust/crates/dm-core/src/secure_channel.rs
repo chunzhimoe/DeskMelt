@@ -42,6 +42,7 @@ const S2C_INFO: &[u8] = b"EasyApp-s2c-v1";
 #[derive(Debug)]
 pub enum SecureChannelError {
     Io(io::Error),
+    HandshakeClosedByPeer,
     RandomFailed(String),
     InvalidMagic,
     InvalidSignature,
@@ -59,6 +60,9 @@ impl fmt::Display for SecureChannelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => write!(f, "transport I/O error: {e}"),
+            Self::HandshakeClosedByPeer => f.write_str(
+                "Server closed the connection during handshake — check the server's Network Access Mode / Allowed Subnets or encryption settings.",
+            ),
             Self::RandomFailed(e) => write!(f, "random number generation failed: {e}"),
             Self::InvalidMagic => f.write_str("invalid secure channel preamble"),
             Self::InvalidSignature => f.write_str("peer Ed25519 handshake signature verification failed"),
@@ -285,7 +289,13 @@ pub fn client_handshake_with_random<S: Read + Write>(
     stream.flush()?;
 
     let mut server_hello = [0u8; SERVER_HELLO_LEN];
-    stream.read_exact(&mut server_hello)?;
+    stream.read_exact(&mut server_hello).map_err(|error| {
+        if matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset) {
+            SecureChannelError::HandshakeClosedByPeer
+        } else {
+            SecureChannelError::Io(error)
+        }
+    })?;
     if server_hello[..5] != MAGIC {
         return Err(SecureChannelError::InvalidMagic);
     }
@@ -736,5 +746,17 @@ mod tests {
             compute_shared_secret(&[0x11u8; 32], &[0u8; 32]),
             Err(SecureChannelError::WeakSharedSecret)
         ));
+    }
+
+    #[test]
+    fn client_reports_clear_error_when_server_closes_during_handshake() {
+        let client_id = DeviceIdentity::generate().unwrap();
+        let (mut client_stream, server_stream) = DuplexStream::pair();
+        // Simulate server closing TCP connection immediately on accept (e.g. NetworkPolicy refusal).
+        drop(server_stream);
+
+        let err = client_handshake(&mut client_stream, &client_id, None).unwrap_err();
+        assert!(matches!(err, SecureChannelError::HandshakeClosedByPeer));
+        assert!(err.to_string().contains("Network Access Mode / Allowed Subnets"));
     }
 }

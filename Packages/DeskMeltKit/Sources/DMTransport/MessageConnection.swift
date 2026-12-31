@@ -155,7 +155,10 @@ public final class MessageConnection: @unchecked Sendable {
                 close(reason: error.localizedDescription)
                 return
             }
-            receiveExact(SecureChannel.serverHelloSize) { [weak self] data in
+            receiveExact(
+                SecureChannel.serverHelloSize,
+                onEOFReason: "Server closed the connection during handshake — check the server's Network Access Mode / Allowed Subnets or encryption settings."
+            ) { [weak self] data in
                 guard let self else { return }
                 do {
                     let completed = try handshake.processServerHello(data)
@@ -239,22 +242,44 @@ public final class MessageConnection: @unchecked Sendable {
         }
     }
 
-    private func receiveExact(_ count: Int, onComplete: @escaping @Sendable (Data) -> Void) {
+    private func receiveExact(
+        _ count: Int,
+        onEOFReason: String? = nil,
+        onComplete: @escaping @Sendable (Data) -> Void
+    ) {
         guard count > 0 else {
             onComplete(Data())
             return
         }
-        connection.receive(minimumIncompleteLength: count, maximumLength: count) { [weak self] data, _, isComplete, error in
+        receiveExactLoop(remaining: count, accumulated: Data(), onEOFReason: onEOFReason, onComplete: onComplete)
+    }
+
+    private func receiveExactLoop(
+        remaining: Int,
+        accumulated: Data,
+        onEOFReason: String?,
+        onComplete: @escaping @Sendable (Data) -> Void
+    ) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: remaining) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             if let error {
                 close(reason: error.localizedDescription)
                 return
             }
-            guard let data, data.count == count else {
-                close(reason: isComplete ? nil : "connection closed during handshake or record read")
+            var buffer = accumulated
+            if let data, !data.isEmpty {
+                buffer.append(data)
+            }
+            let newRemaining = remaining - (data?.count ?? 0)
+            if newRemaining == 0 {
+                onComplete(buffer)
                 return
             }
-            onComplete(data)
+            if isComplete || (data?.isEmpty ?? true) {
+                close(reason: onEOFReason ?? (isComplete ? nil : "connection closed during handshake or record read"))
+                return
+            }
+            receiveExactLoop(remaining: newRemaining, accumulated: buffer, onEOFReason: onEOFReason, onComplete: onComplete)
         }
     }
 
