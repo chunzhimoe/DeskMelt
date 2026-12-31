@@ -18,12 +18,17 @@ public struct SavedServer: Codable, Sendable, Equatable, Identifiable {
     public var notes: String?
     /// Optional network mode label (e.g. `"easytier"`, `"tailscale"`, `"lan"`, `"custom"`).
     public var networkMode: String?
+    /// Pinned cryptographic server device ID from `SecureChannel` (MITM protection).
+    public var serverDeviceId: String?
+    /// Pinned Ed25519 public key (lowercase hex) of the server from `SecureChannel`.
+    public var serverPublicKeyHex: String?
 
     public var id: String { "\(host):\(port)" }
     public var displayName: String { name ?? host }
 
     public init(host: String, port: UInt16, name: String?, serverID: UUID?, lastConnected: Date,
-                serverPlatform: ServerPlatform? = nil, notes: String? = nil, networkMode: String? = nil) {
+                serverPlatform: ServerPlatform? = nil, notes: String? = nil, networkMode: String? = nil,
+                serverDeviceId: String? = nil, serverPublicKeyHex: String? = nil) {
         self.host = host
         self.port = port
         self.name = name
@@ -32,6 +37,8 @@ public struct SavedServer: Codable, Sendable, Equatable, Identifiable {
         self.serverPlatform = serverPlatform
         self.notes = notes
         self.networkMode = networkMode
+        self.serverDeviceId = serverDeviceId
+        self.serverPublicKeyHex = serverPublicKeyHex
     }
 }
 
@@ -117,16 +124,24 @@ public final class SavedServerStore {
         pairingCodes.read(account: "\(host):\(port)")
     }
 
-    /// After a successful hello: keeps the pairing code and moves the server to the top, preserving existing notes/networkMode unless updated.
+    public func pinnedServerPublicKeyHex(host: String, port: UInt16) -> String? {
+        servers.first { $0.host == host && $0.port == port }?.serverPublicKeyHex
+    }
+
+    /// After a successful hello: keeps the pairing code and moves the server to the top, preserving existing notes/networkMode/pinned identity unless updated.
     func record(host: String, port: UInt16, pairingCode: String, name: String, serverID: UUID,
-                serverPlatform: ServerPlatform? = nil, notes: String? = nil, networkMode: String? = nil) {
+                serverPlatform: ServerPlatform? = nil, notes: String? = nil, networkMode: String? = nil,
+                serverDeviceId: String? = nil, serverPublicKeyHex: String? = nil) {
         let existing = servers.first { $0.host == host && $0.port == port }
         let resolvedNotes = Self.normalizedOptional(notes) ?? existing?.notes
         let resolvedNetworkMode = Self.normalizedOptional(networkMode) ?? existing?.networkMode
+        let resolvedDeviceId = Self.normalizedOptional(serverDeviceId) ?? existing?.serverDeviceId
+        let resolvedPublicKeyHex = Self.normalizedOptional(serverPublicKeyHex)?.lowercased() ?? existing?.serverPublicKeyHex
         pairingCodes.write(pairingCode, account: "\(host):\(port)")
         servers.removeAll { $0.host == host && $0.port == port }
         servers.insert(SavedServer(host: host, port: port, name: name, serverID: serverID, lastConnected: Date(),
-                                   serverPlatform: serverPlatform, notes: resolvedNotes, networkMode: resolvedNetworkMode), at: 0)
+                                   serverPlatform: serverPlatform, notes: resolvedNotes, networkMode: resolvedNetworkMode,
+                                   serverDeviceId: resolvedDeviceId, serverPublicKeyHex: resolvedPublicKeyHex), at: 0)
         save()
     }
 

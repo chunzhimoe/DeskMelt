@@ -48,8 +48,13 @@
 |---|---|---|---|---|
 | **macOS** | Server | macOS 15.0+（Sequoia） | 推荐 Apple Silicon（HEVC 低延迟 Retina）；Intel Mac 自动降级为 H.264 1x | 屏幕录制（Screen Recording）、辅助功能（Accessibility） |
 | **macOS** | Client | macOS 15.0+（Sequoia） | 支持 VideoToolbox H.264/HEVC 硬件解码 | 无需特殊权限（本地代理 `.app` 需 ad-hoc 签名） |
-| **Windows** | Server | Windows 10 2004+ / Windows 11 (x64) | Direct3D 11 GPU；支持 NVENC / Intel QSV / AMD AMF 硬件编码（否则降级软件/兼容模式） | 可选管理员服务 `deskmelt-input-service`（仅 UAC / 管理员窗口） |
-| **Windows** | Client | Windows 10 2004+ / Windows 11 (x64) | Direct3D 11 + Media Foundation H.264/HEVC 解码 | 无需管理员权限 |
+| **Windows** | Server | **Windows 10 Enterprise LTSC 2021 (21H2, Build 19044)** / Windows 10 21H2+ / Windows 11 (x64) | Direct3D 11 GPU；优先 NVENC / Intel QSV / AMD AMF 硬件 H.264（LTSC 默认无 Store HEVC 扩展时自动回退 H.264） | 可选管理员服务 `deskmelt-input-service`（仅 UAC / 管理员窗口） |
+| **Windows** | Client | **Windows 10 Enterprise LTSC 2021 (21H2, Build 19044)** / Windows 10 21H2+ / Windows 11 (x64) | Direct3D 11 + Media Foundation H.264 解码（HEVC 按本机 MFT 探测可选启用） | 无需管理员权限 |
+
+> **Windows 10 Enterprise LTSC 2021（Build 19044）已确认目标基线说明**：
+> - **默认无 Microsoft Store / MSIX 生态**：应用发现以 Start Menu `.lnk`、桌面 `.lnk`、Uninstall/App Paths 注册表与自定义 `.exe` 路径为第一优先级；Store/MSIX 扫描作为可选非阻塞扩展。
+> - **音视频兼容边界**：LTSC 默认通常不含 Store 版 HEVC 扩展，客户端/服务端启动探测会自动协商至 H.264；WASAPI 进程级回环（`PROCESS_LOOPBACK`，官方最低声明 Build 20348）在 Build 19044 上不保证全量可用，需在 Phase 7 为整机音频增加经典 WASAPI 设备回环（`GetDefaultAudioEndpoint` + `AUDCLNT_STREAMFLAGS_LOOPBACK`）兜底。
+> - **WGC 与 DWM 降级**：Build 19044 支持 `CreateFreeThreaded` 与 `SetIsCursorCaptureEnabled(false)`，不支持隐藏采集黄框（`IsBorderRequired` 为 Win11+）及 Mica/圆角，所有 Win11 专属 WGC/DWM 调用均已核实具备安全降级。
 
 ### 2.2 能力自动检测计划（启动时与设置页诊断）
 1. **网络后端探测**：依次探测 EasyTier CLI（`127.0.0.1:15888`、`127.0.0.1:15999`、自定义端口）、本地虚拟 TUN 网卡（macOS `utun*` / Windows Wintun `et_*`）、Tailscale CLI（`tailscale status --json`）、本地私网 IPv4 接口。
@@ -92,7 +97,7 @@
 - **目标**：从“仅 Dock/任务栏”升级为“可控的全量已安装应用发布中心”。
 - **核心任务**：
   1. **macOS 服务端**：将 `InstalledAppIndex.swift` 升级为完整 `AppCatalog`（扫描 `/System/Applications`、`/Applications`、`~/Applications`），接入 `ServerSettings` 的应用发布模式（`dockOnly` / `whitelist` / `allInstalled`）与白名单。
-  2. **Windows 服务端**：扩展 `win/apps.rs`，枚举开始菜单 `.lnk` 与 `shell:AppsFolder` 已安装应用，接入 `config.rs` 白名单配置。
+  2. **Windows 服务端（针对 Windows 10 Enterprise LTSC 2021 优化）**：因 LTSC 默认无 Microsoft Store，扩展 `win/apps.rs` 时优先支持 **Start Menu 递归 `.lnk`**（`%ProgramData%` & `%APPDATA%`）、**桌面 `.lnk`**、**Uninstall / App Paths 注册表**（覆盖 AutoCAD / SolidWorks / Photoshop / Office 等专业桌面软件）以及**手动添加自定义 `.exe` 路径**；`shell:AppsFolder` / MSIX 扫描作为可选、失败不阻断的补充来源，统一接入 `config.rs` 白名单配置。
   3. **强制访问过滤**：在 `listApps`、`launchApp` 以及 `WindowCatalog`（`list()`/`window()`/`is_offered`）统一执行白名单过滤，防止未授权应用被列表暴露或绕过拉流。
   4. **客户端 App Center UI**：在 `DMClientUI/MainView.swift` 与 `deskmelt-client-win/src/main_window.rs` 提供搜索、分组（按主机/运行状态/收藏）、一键启动与图标缓存刷新。
 - **验收标准**：
@@ -127,7 +132,7 @@
 - **目标**：针对 EasyTier P2P 与 Relay 混合网络（延迟抖动、NAT 转发）优化传输体验。
 - **核心任务**：
   1. 剪贴板与大文件传输：结合 Phase 2 权限控制支持策略开关、断点续传/大文件限速与传输进度体验优化。
-  2. 视频与音频自适应：评估 EasyTier Relay 场景下的 `BitrateController`、`CaptureScaleController`、`AudioJitterPolicy` 阈值，增加网络模式（P2P / Relay + RTT）诊断展示。
+  2. 视频与音频自适应：评估 EasyTier Relay 场景下的 `BitrateController`、`CaptureScaleController`、`AudioJitterPolicy` 阈值，增加网络模式（P2P / Relay + RTT）诊断展示；**针对 Windows 10 LTSC 2021（Build 19044）补齐经典 WASAPI 设备回环兜底**（当 `AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK` 在 19044 上不可用时自动降级，避免整机音频中断）。
 - **验收标准**：
   - 模拟高延迟/抖动（50ms–150ms, 1% 丢包）下视频帧率平滑降级、音频无持续卡顿，文件拖放稳定完成且不阻塞控制心跳。
 

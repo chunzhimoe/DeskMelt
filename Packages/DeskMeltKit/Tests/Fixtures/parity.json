@@ -755,6 +755,66 @@
       ]
     },
     {
+      "id": "P-device-identity",
+      "title": "Device cryptographic Ed25519 identity, device ID derivation, and fingerprint formatting",
+      "status": "fixture",
+      "fixtures": [
+        "transport/secure-channel.json"
+      ],
+      "swift": [
+        {
+          "path": "Packages/DeskMeltKit/Sources/DMTransport/DeviceIdentity.swift",
+          "symbol": "deriveDeviceID"
+        }
+      ],
+      "rust": [
+        {
+          "path": "Apps/DeskMeltRust/crates/dm-core/src/device_identity.rs",
+          "symbol": "derive_device_id"
+        }
+      ]
+    },
+    {
+      "id": "P-secure-channel",
+      "title": "Authenticated encrypted transport handshake (X25519 + Ed25519 + HKDF-SHA256) and ChaCha20-Poly1305 record framing",
+      "status": "fixture",
+      "fixtures": [
+        "transport/secure-channel.json"
+      ],
+      "swift": [
+        {
+          "path": "Packages/DeskMeltKit/Sources/DMTransport/SecureChannel.swift",
+          "symbol": "deriveSessionKeys"
+        }
+      ],
+      "rust": [
+        {
+          "path": "Apps/DeskMeltRust/crates/dm-core/src/secure_channel.rs",
+          "symbol": "derive_session_keys"
+        }
+      ]
+    },
+    {
+      "id": "P-device-permissions",
+      "title": "Per-device RBAC permission policy and action enforcement",
+      "status": "fixture",
+      "fixtures": [
+        "transport/device-permissions.json"
+      ],
+      "swift": [
+        {
+          "path": "Packages/DeskMeltKit/Sources/DMTransport/DevicePermissions.swift",
+          "symbol": "permitsAction"
+        }
+      ],
+      "rust": [
+        {
+          "path": "Apps/DeskMeltRust/crates/dm-core/src/device_permissions.rs",
+          "symbol": "permits_action"
+        }
+      ]
+    },
+    {
       "id": "P-local-ime",
       "title": "Client: who gets a hardware key with the local input method (rules mobile / mac / windows)",
       "status": "fixture",

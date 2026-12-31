@@ -1033,6 +1033,7 @@ impl Remote {
                     DriverConfig {
                         acknowledges_video: true,
                         connect_timeout: CONNECT_TIMEOUT,
+                        ..Default::default()
                     },
                     move |ev| {
                         let _ = ev_tx.send(ev);
@@ -2958,6 +2959,7 @@ fn run_event_loop(
                 };
                 eprintln!("[deskmelt-mcp] {redacted}");
             }
+            DriverEvent::PeerVerified { .. } => {}
             DriverEvent::Output(out) => {
                 handle_output(out, &state);
             }

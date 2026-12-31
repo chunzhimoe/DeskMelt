@@ -114,6 +114,34 @@ private struct SecurityTab: View {
                 Text(L10n.text("Clients enter this code once, or the six digits Pair with Code shows; they keep the pairing code in their keychain."))
             }
             Section {
+                LabeledContent(L10n.text("Device Fingerprint")) {
+                    Text(controller.serverIdentity.fingerprint)
+                        .font(.system(.body, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+                Toggle(L10n.text("Require Encrypted Connections"), isOn: $settings.requireEncryption)
+                Toggle(L10n.text("Allow Legacy Plaintext on Tailscale"), isOn: $settings.allowLegacyPlaintextOnTailscale)
+                    .disabled(!settings.requireEncryption)
+            } header: {
+                Text(L10n.text("Transport Security"))
+            } footer: {
+                Text(L10n.text("Uses X25519 + Ed25519 mutual authentication and ChaCha20-Poly1305 encryption for all traffic. Legacy plaintext compatibility only applies to Tailscale/loopback peers."))
+            }
+            Section {
+                if controller.trustedDevices.isEmpty {
+                    Text(L10n.text("No trusted devices paired yet."))
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(controller.trustedDevices) { device in
+                        TrustedDeviceRow(device: device, controller: controller)
+                    }
+                }
+            } header: {
+                Text(L10n.text("Trusted Devices"))
+            } footer: {
+                Text(L10n.text("Devices are authenticated by cryptographic identity. Revoking a device disconnects it immediately."))
+            }
+            Section {
                 Toggle(L10n.text("Allow Other Tailscale Users"), isOn: $settings.allowsOtherTailscaleUsers)
                 // Who can connect: the devices of this Mac's own user, and the devices of other users when this is on.
                 SettingsThumbnailView(thumbnail: settings.allowsOtherTailscaleUsers ? .tailscaleOtherUsers : .tailscaleOwnDevices)
@@ -152,6 +180,74 @@ private struct SecurityTab: View {
         } message: {
             Text(L10n.text("Connected clients stay connected. Next time, every client needs the new code."))
         }
+    }
+}
+
+@MainActor
+private struct TrustedDeviceRow: View {
+    let device: TrustedDeviceRecord
+    let controller: ServerController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(device.name).font(.headline)
+                        if device.isRevoked {
+                            Text(L10n.text("Revoked"))
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(DeskMeltTheme.danger)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(DeskMeltTheme.danger.opacity(0.14), in: Capsule())
+                        }
+                    }
+                    Text(verbatim: "\(device.fingerprint) · \(device.lastSeenAt.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if device.isRevoked {
+                    Button(L10n.text("Restore")) { controller.unrevokeDevice(deviceID: device.deviceID) }
+                } else {
+                    Button(L10n.text("Revoke"), role: .destructive) { controller.revokeDevice(deviceID: device.deviceID) }
+                }
+                Button(L10n.text("Delete"), role: .destructive) { controller.deleteDevice(deviceID: device.deviceID) }
+            }
+            if !device.isRevoked {
+                VStack(alignment: .leading, spacing: 6) {
+                    Picker(L10n.text("Input Mode"), selection: binding(\.inputMode)) {
+                        Text(L10n.text("Compatible")).tag(DeviceInputMode.compatible)
+                        Text(L10n.text("Background")).tag(DeviceInputMode.background)
+                        Text(L10n.text("Read Only")).tag(DeviceInputMode.readOnly)
+                    }
+                    .pickerStyle(.segmented)
+                    HStack(spacing: 12) {
+                        Toggle(L10n.text("View"), isOn: binding(\.allowView))
+                        Toggle(L10n.text("Launch"), isOn: binding(\.allowLaunch))
+                        Toggle(L10n.text("Control"), isOn: binding(\.allowControl))
+                        Toggle(L10n.text("Files"), isOn: binding(\.allowFileTransfer))
+                        Toggle(L10n.text("Clipboard"), isOn: binding(\.allowClipboard))
+                        Toggle(L10n.text("Audio"), isOn: binding(\.allowAudio))
+                    }
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func binding<Value>(_ keyPath: WritableKeyPath<DevicePermissions, Value>) -> Binding<Value> {
+        Binding(
+            get: { device.permissions[keyPath: keyPath] },
+            set: { newValue in
+                var updated = device.permissions
+                updated[keyPath: keyPath] = newValue
+                controller.updateDevicePermissions(deviceID: device.deviceID, permissions: updated)
+            }
+        )
     }
 }
 

@@ -10,15 +10,17 @@ use std::io::{self, Read};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use dm_core::device_permissions::{DeviceAction, DevicePermissions};
 use dm_core::elevated_control::{Consent, HelperPresence};
 use dm_core::gamepad;
+use dm_core::secure_channel::{EncryptedReader, MAGIC, SecureChannelError, TransportReader, server_handshake};
 use dm_protocol::{
-    ControlMessage, FilePurpose, FrameError, HEADER_SIZE, Hello, HelloAck, PROTOCOL_VERSION, RemoteSessionState,
-    ServerPlatform, StreamActivity, WindowInfo, WireMessage,
+    AudioMode, ControlMessage, FilePurpose, FrameError, HEADER_SIZE, Hello, HelloAck, PROTOCOL_VERSION,
+    RemoteSessionState, ServerPlatform, StreamActivity, WindowInfo, WireMessage,
 };
 use socket2::{SockRef, TcpKeepalive};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
@@ -40,14 +42,21 @@ use crate::win::{clock, notifications, session_state, vigem, window};
 
 /// Work for the worker thread.
 enum Request {
-    ListWindows,
+    ListWindows { permissions: DevicePermissions },
     Thumbnail { window_id: u32, max_pixel_size: u32 },
     CloseWindow { window_id: u32 },
-    ListApps,
-    LaunchApp { bundle_id: String },
+    ListApps { permissions: DevicePermissions },
+    LaunchApp { bundle_id: String, permissions: DevicePermissions },
     QuitApp { bundle_id: String },
     AppIcon { bundle_id: String },
     OpenNotification { id: u32, app_id: Option<String> },
+}
+
+/// Cryptographic identity established by `EAPP\x01` handshake (`None` only for allowed legacy plaintext sessions).
+#[derive(Clone, Debug)]
+struct PeerIdentity {
+    device_id: String,
+    public_key_hex: String,
 }
 
 pub fn run(server: Arc<Server>, stream: TcpStream, peer: SocketAddr) {
@@ -75,7 +84,45 @@ fn serve(server: &Arc<Server>, stream: TcpStream, peer: SocketAddr) -> io::Resul
     // A client that stops reading fills the socket's buffers and a write would wait for ever, holding the send lock and,
     // through a pong, the reader thread too: a write stuck this long fails, and `Outbox` then closes the connection.
     stream.set_write_timeout(Some(dm_core::server_silence::SILENCE_LIMIT))?;
-    let sender = Outbox { stream: Arc::new(Mutex::new(stream)) };
+
+    // Auto-detect `EAPP\x01` encrypted preamble vs legacy plaintext 5-byte frame header.
+    let mut initial_5 = [0u8; HEADER_SIZE];
+    match reader.read_exact(&mut initial_5) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+        Err(error) => return Err(error),
+    }
+
+    let (mut transport_reader, sender, peer_identity, mut pending_header) = if initial_5 == MAGIC {
+        let mut handshake_stream = stream.try_clone()?;
+        let outcome = match server_handshake(&mut handshake_stream, &server.device_identity, Some(initial_5)) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                log!("{peer}: secure handshake failed: {error}");
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                return Ok(());
+            }
+        };
+        log!("{peer}: encrypted session verified (device {}, fingerprint {})", outcome.peer_device_id, outcome.peer_fingerprint);
+        let peer_id = PeerIdentity {
+            device_id: outcome.peer_device_id,
+            public_key_hex: outcome.peer_public_key_hex,
+        };
+        let enc_reader = TransportReader::Encrypted(EncryptedReader::new(reader, outcome.recv_key));
+        let outbox = Outbox::encrypted(stream, outcome.send_key);
+        (enc_reader, outbox, Some(peer_id), None)
+    } else {
+        let settings = server.settings.read().unwrap().clone();
+        let plaintext_allowed = !settings.require_encryption
+            || (settings.allow_legacy_plaintext_on_tailscale && dm_core::address::is_allowed(peer.ip()));
+        if !plaintext_allowed {
+            log!("{peer}: refused plaintext connection (require_encryption=true)");
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return Ok(());
+        }
+        (TransportReader::Plain(reader), Outbox::plain(stream), None, Some(initial_5))
+    };
+
     let _runtime = crate::win::runtime::Mta::new().map_err(|error| io::Error::other(error.to_string()))?;
     let requests = start_worker(server.clone(), sender.clone());
     let mut streams = Streams {
@@ -92,9 +139,18 @@ fn serve(server: &Arc<Server>, stream: TcpStream, peer: SocketAddr) -> io::Resul
         max_video_size: None,
         consent: Arc::default(),
     };
-    let result = receive(server, &mut reader, &sender, &requests, &mut streams, peer);
+    let result = receive(
+        server,
+        &mut transport_reader,
+        &mut pending_header,
+        &sender,
+        &requests,
+        &mut streams,
+        peer,
+        peer_identity.as_ref(),
+    );
     // Do not wait for an encoder callback blocked in a socket write while stopping its worker.
-    let _ = reader.shutdown(std::net::Shutdown::Both);
+    let _ = transport_reader.get_ref().shutdown(std::net::Shutdown::Both);
     streams.watching.store(false, Ordering::Relaxed);
     // Lets go of what the client's pad held and unplugs it.
     streams.gamepad = None;
@@ -137,17 +193,19 @@ struct Streams {
 
 fn receive(
     server: &Arc<Server>,
-    reader: &mut TcpStream,
+    reader: &mut TransportReader<TcpStream>,
+    pending_header: &mut Option<[u8; HEADER_SIZE]>,
     sender: &Outbox,
     requests: &Sender<Request>,
     streams: &mut Streams,
     peer: SocketAddr,
+    peer_identity: Option<&PeerIdentity>,
 ) -> io::Result<()> {
     let mut is_authenticated = false;
     let mut last_stream_generation = streams.table.generation();
     let mut last_message = Instant::now();
     loop {
-        let message = match read_message(reader) {
+        let message = match read_message(reader, pending_header) {
             Ok(message) => message,
             Err(ReadError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(ReadError::Io(error)) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
@@ -161,6 +219,10 @@ fn receive(
                 return Ok(());
             }
             Err(ReadError::Io(error)) => return Err(error),
+            Err(ReadError::Crypto(error)) => {
+                log!("{peer}: closed on encrypted transport error: {error}");
+                return Err(io::Error::new(io::ErrorKind::InvalidData, error.to_string()));
+            }
             Err(ReadError::Frame(FrameError::Json(error))) => {
                 // A control message this server cannot read closes the connection, as on the Mac (`MessageConnection`):
                 // a new message needs a protocol version of its own, and peers of another version are refused at the
@@ -171,152 +233,194 @@ fn receive(
             Err(ReadError::Frame(error)) => return Err(io::Error::new(io::ErrorKind::InvalidData, error.to_string())),
         };
         last_message = Instant::now();
-        if let WireMessage::File(packet) = message {
-            if let Some(transfers) = streams.transfers.as_ref().filter(|_| is_authenticated) {
-                transfers.receive(packet);
+        let peer_device_id = peer_identity.map(|id| id.device_id.as_str());
+        if is_authenticated {
+            let Some(permissions) = server.permissions_for(peer_device_id) else {
+                log!("{peer}: device revoked during active session; closing");
+                reject(sender, &text("error.device_revoked", &[]));
+                return Ok(());
+            };
+            if let WireMessage::File(packet) = message {
+                if permissions.permits_action(DeviceAction::FileTransfer)
+                    && let Some(transfers) = streams.transfers.as_ref()
+                {
+                    transfers.receive(packet);
+                }
+                continue;
             }
-            continue;
-        }
-        if let WireMessage::Gamepad(packet) = message {
-            // Before hello, and without the driver, a pad is nobody's.
-            if let Some(gamepad) = streams.gamepad.as_ref().filter(|_| is_authenticated) {
-                match streams.table.with(packet.stream_id, |stream| stream.is_ended()) {
-                    Some(false) => gamepad.packet(packet),
-                    // A window that is gone holds nothing, also when no control message has cleared it away yet.
-                    _ => gamepad.stream_closed(packet.stream_id),
+            if let WireMessage::Gamepad(packet) = message {
+                if permissions.permits_action(DeviceAction::Control)
+                    && let Some(gamepad) = streams.gamepad.as_ref()
+                {
+                    match streams.table.with(packet.stream_id, |stream| stream.is_ended()) {
+                        Some(false) => gamepad.packet(packet),
+                        // A window that is gone holds nothing, also when no control message has cleared it away yet.
+                        _ => gamepad.stream_closed(packet.stream_id),
+                    }
+                }
+                continue;
+            }
+            let WireMessage::Control(message) = message else { continue };
+            // Streams that ended on their own (the window closed) have told the client already.
+            let ended = streams.table.take_ended();
+            if !ended.is_empty()
+                && let Some(injector) = &streams.injector
+            {
+                // The client's releases for a window that has gone (⌘ of ⌘W) are dropped below, for want of a stream: let go of
+                // what this connection holds here, as for `CloseStream`.
+                injector.release_all();
+            }
+            for stream in ended {
+                if let Some(watcher) = &streams.auto_open
+                    && stream.parent.is_none()
+                {
+                    watcher.forget_stream(stream.id);
+                }
+                if let Some(controls) = &streams.controls {
+                    controls.end_stream(stream.id);
+                }
+                if let Some(injector) = &streams.injector {
+                    injector.invalidate_elements(stream.id);
+                }
+                if let Some(gamepad) = &streams.gamepad {
+                    gamepad.stream_closed(stream.id);
+                }
+                stream.stop();
+            }
+            if let ControlMessage::Clipboard { value } = message {
+                if permissions.permits_action(DeviceAction::Clipboard) {
+                    crate::win::clipboard::apply(value);
+                }
+            } else if let ControlMessage::SetNotificationForwarding { is_enabled } = &message {
+                if let Some(listener) = streams.listener {
+                    server.set_notifications(listener, *is_enabled && permissions.permits_action(DeviceAction::View));
+                }
+            } else if let ControlMessage::SetElevatedInput { is_enabled } = &message {
+                if !permissions.permits_action(DeviceAction::Control) {
+                    sender.send(ControlMessage::Error { message: text("error.permission_denied", &[]) });
+                } else {
+                    // Never on for a connection of this PC's own, which is not offered it (`watch_session_state`).
+                    let is_enabled =
+                        streams.injector.as_ref().is_some_and(|injector| injector.elevated_switch().give(*is_enabled));
+                    log!(
+                        "elevated: {peer}: control of administrator windows and prompts turned {} for this connection",
+                        if is_enabled { "on" } else { "off" }
+                    );
+                }
+            } else if let ControlMessage::SetControlsOnly { is_enabled } = &message {
+                if *is_enabled && !permissions.permits_action(DeviceAction::Control) {
+                    sender.send(ControlMessage::Error { message: text("error.permission_denied", &[]) });
+                } else if let Some(controls) = &mut streams.controls {
+                    controls.set_controls_only(*is_enabled);
+                }
+            } else if let ControlMessage::SetAudio { mode } = &message {
+                if let Some(audio) = &streams.audio {
+                    if *mode != AudioMode::Off && !permissions.permits_action(DeviceAction::Audio) {
+                        audio.set_mode(AudioMode::Off);
+                        sender.send(ControlMessage::Error { message: text("error.permission_denied", &[]) });
+                    } else {
+                        audio.set_mode(*mode);
+                    }
+                }
+            } else if is_file_transfer_control(&message) {
+                if permissions.permits_action(DeviceAction::FileTransfer) {
+                    let _ = streams.transfers.as_ref().is_some_and(|transfers| transfers.handle(&message));
+                } else {
+                    sender.send(ControlMessage::Error { message: text("error.permission_denied", &[]) });
+                }
+            } else if !handle_stream_message(&message, server, sender, streams, &permissions) {
+                handle(message, sender, requests, &permissions);
+            }
+            // viewedApps / entireMac follow the streams shown without inspecting windows on every FrameAck or input.
+            // This runs after the message was handled, so a new stream's `StartCapture` comes before its sound is looked
+            // for, as on the Mac (G-79: the sound's lookup there held up the picture of the window just opened).
+            let stream_generation = streams.table.generation();
+            if stream_generation != last_stream_generation {
+                last_stream_generation = stream_generation;
+                if let Some(audio) = &streams.audio {
+                    audio.streams_changed();
                 }
             }
             continue;
         }
         let WireMessage::Control(message) = message else { continue };
-        if !is_authenticated {
-            let ControlMessage::Hello { value: hello } = message else {
-                reject(sender, "hello expected");
+        let ControlMessage::Hello { value: hello } = message else {
+            reject(sender, "hello expected");
+            return Ok(());
+        };
+        match check_hello(server, &hello, peer, peer_identity) {
+            Ok(is_short_code) => {
+                is_authenticated = true;
+                if let Some(id) = peer_identity {
+                    server.record_trusted_device(&id.device_id, &id.public_key_hex, &hello.device_name);
+                }
+                let right_command_is_windows = hello.right_command_is_windows_key == Some(true);
+                let command = server.settings.read().unwrap().command_key.mapping_for(right_command_is_windows);
+                let session = auto_open::new_session();
+                let recorder = Recorder { server: server.clone(), session };
+                let injector = Injector::new(
+                    command,
+                    peer.to_string(),
+                    sender.clone(),
+                    Arc::downgrade(&streams.table),
+                    recorder,
+                    streams.consent.clone(),
+                );
+                streams.auto_open =
+                    Some(Watcher::start(server.clone(), session, Arc::downgrade(&streams.table), sender.clone()));
+                streams.controls = Some(Participant::start(
+                    server.clone(),
+                    session,
+                    Arc::downgrade(&streams.table),
+                    sender.clone(),
+                    hello.draws_remote_pointer == Some(true),
+                ));
+                let elevated = injector.elevated_switch();
+                let drops = Drops { streams: Arc::downgrade(&streams.table), dropper: injector.dropper() };
+                streams.injector = Some(injector);
+                streams.accepts_video_canvas = hello.accepts_video_canvas == Some(true);
+                streams.max_video_size =
+                    dm_core::video_limit::VideoSizeLimit::new(hello.max_video_width, hello.max_video_height);
+                streams.audio = Some(AudioPipeline::new(sender.clone(), Arc::downgrade(&streams.table)));
+                streams.transfers = Some(Transfers::start(server.clone(), sender.clone(), drops));
+                let has_virtual_gamepad = vigem::is_available();
+                streams.gamepad = if has_virtual_gamepad { Gamepad::start() } else { None };
+                streams.listener = Some(server.add_listener(peer_identity.map(|id| id.device_id.clone()), sender.clone()));
+                log!(
+                    "{peer}: hello from {} ({}), ⌘ is {command:?} (client asked for the right ⌘ as Windows: {:?})",
+                    hello.device_name,
+                    hello.app_version,
+                    hello.right_command_is_windows_key
+                );
+                sender.send(hello_ack(server, streams.gamepad.is_some(), is_short_code));
+                if is_short_code {
+                    log!("{peer}: {} paired with the six-digit code", hello.device_name);
+                    server.one_time_code.finish(Some(&hello.device_name));
+                }
+                if let Some(cursor) = crate::win::cursor::current() {
+                    sender.send(ControlMessage::Cursor { value: cursor });
+                }
+                let gamepad = streams.gamepad.as_ref().map(Gamepad::sender);
+                watch_session_state(sender.clone(), streams.watching.clone(), gamepad, elevated, dm_core::address::is_own(peer.ip()));
+            }
+            Err(text) => {
+                log!("{peer}: refused: {text}");
+                reject(sender, &text);
                 return Ok(());
-            };
-            match check_hello(server, &hello, peer) {
-                Ok(is_short_code) => {
-                    is_authenticated = true;
-                    let right_command_is_windows = hello.right_command_is_windows_key == Some(true);
-                    let command = server.settings.read().unwrap().command_key.mapping_for(right_command_is_windows);
-                    let session = auto_open::new_session();
-                    let recorder = Recorder { server: server.clone(), session };
-                    let injector = Injector::new(
-                        command,
-                        peer.to_string(),
-                        sender.clone(),
-                        Arc::downgrade(&streams.table),
-                        recorder,
-                        streams.consent.clone(),
-                    );
-                    streams.auto_open =
-                        Some(Watcher::start(server.clone(), session, Arc::downgrade(&streams.table), sender.clone()));
-                    streams.controls = Some(Participant::start(
-                        server.clone(),
-                        session,
-                        Arc::downgrade(&streams.table),
-                        sender.clone(),
-                        hello.draws_remote_pointer == Some(true),
-                    ));
-                    let elevated = injector.elevated_switch();
-                    let drops = Drops { streams: Arc::downgrade(&streams.table), dropper: injector.dropper() };
-                    streams.injector = Some(injector);
-                    streams.accepts_video_canvas = hello.accepts_video_canvas == Some(true);
-                    streams.max_video_size =
-                        dm_core::video_limit::VideoSizeLimit::new(hello.max_video_width, hello.max_video_height);
-                    streams.audio = Some(AudioPipeline::new(sender.clone(), Arc::downgrade(&streams.table)));
-                    streams.transfers = Some(Transfers::start(server.clone(), sender.clone(), drops));
-                    let has_virtual_gamepad = vigem::is_available();
-                    streams.gamepad = if has_virtual_gamepad { Gamepad::start() } else { None };
-                    streams.listener = Some(server.add_listener(sender.clone()));
-                    log!(
-                        "{peer}: hello from {} ({}), ⌘ is {command:?} (client asked for the right ⌘ as Windows: {:?})",
-                        hello.device_name,
-                        hello.app_version,
-                        hello.right_command_is_windows_key
-                    );
-                    sender.send(hello_ack(server, streams.gamepad.is_some(), is_short_code));
-                    if is_short_code {
-                        log!("{peer}: {} paired with the six-digit code", hello.device_name);
-                        server.one_time_code.finish(Some(&hello.device_name));
-                    }
-                    if let Some(cursor) = crate::win::cursor::current() {
-                        sender.send(ControlMessage::Cursor { value: cursor });
-                    }
-                    let gamepad = streams.gamepad.as_ref().map(Gamepad::sender);
-                    watch_session_state(sender.clone(), streams.watching.clone(), gamepad, elevated, dm_core::address::is_own(peer.ip()));
-                }
-                Err(text) => {
-                    log!("{peer}: refused: {text}");
-                    reject(sender, &text);
-                    return Ok(());
-                }
-            }
-            continue;
-        }
-        // Streams that ended on their own (the window closed) have told the client already.
-        let ended = streams.table.take_ended();
-        if !ended.is_empty()
-            && let Some(injector) = &streams.injector
-        {
-            // The client's releases for a window that has gone (⌘ of ⌘W) are dropped below, for want of a stream: let go of
-            // what this connection holds here, as for `CloseStream`.
-            injector.release_all();
-        }
-        for stream in ended {
-            if let Some(watcher) = &streams.auto_open
-                && stream.parent.is_none()
-            {
-                watcher.forget_stream(stream.id);
-            }
-            if let Some(controls) = &streams.controls {
-                controls.end_stream(stream.id);
-            }
-            if let Some(injector) = &streams.injector {
-                injector.invalidate_elements(stream.id);
-            }
-            if let Some(gamepad) = &streams.gamepad {
-                gamepad.stream_closed(stream.id);
-            }
-            stream.stop();
-        }
-        if let ControlMessage::Clipboard { value } = message {
-            crate::win::clipboard::apply(value);
-        } else if let ControlMessage::SetNotificationForwarding { is_enabled } = &message {
-            if let Some(listener) = streams.listener {
-                server.set_notifications(listener, *is_enabled);
-            }
-        } else if let ControlMessage::SetElevatedInput { is_enabled } = &message {
-            // Never on for a connection of this PC's own, which is not offered it (`watch_session_state`).
-            let is_enabled = streams.injector.as_ref().is_some_and(|injector| injector.elevated_switch().give(*is_enabled));
-            log!(
-                "elevated: {peer}: control of administrator windows and prompts turned {} for this connection",
-                if is_enabled { "on" } else { "off" }
-            );
-        } else if let ControlMessage::SetControlsOnly { is_enabled } = &message {
-            if let Some(controls) = &mut streams.controls {
-                controls.set_controls_only(*is_enabled);
-            }
-        } else if let ControlMessage::SetAudio { mode } = &message {
-            if let Some(audio) = &streams.audio {
-                audio.set_mode(*mode);
-            }
-        } else if streams.transfers.as_ref().is_some_and(|transfers| transfers.handle(&message)) {
-            // Taken by the file transfers' thread.
-        } else if !handle_stream_message(&message, server, sender, streams) {
-            handle(message, sender, requests);
-        }
-        // viewedApps / entireMac follow the streams shown without inspecting windows on every FrameAck or input.
-        // This runs after the message was handled, so a new stream's `StartCapture` comes before its sound is looked
-        // for, as on the Mac (G-79: the sound's lookup there held up the picture of the window just opened).
-        let stream_generation = streams.table.generation();
-        if stream_generation != last_stream_generation {
-            last_stream_generation = stream_generation;
-            if let Some(audio) = &streams.audio {
-                audio.streams_changed();
             }
         }
     }
+}
+
+fn is_file_transfer_control(message: &ControlMessage) -> bool {
+    matches!(
+        message,
+        ControlMessage::OfferFiles { .. }
+            | ControlMessage::FileOfferAnswer { .. }
+            | ControlMessage::FileAck { .. }
+            | ControlMessage::FileTransferEnded { .. }
+            | ControlMessage::CancelFileTransfer { .. }
+    )
 }
 
 /// Messages about streams. Returns false for other messages.
@@ -325,10 +429,15 @@ fn handle_stream_message(
     server: &Arc<Server>,
     sender: &Outbox,
     streams: &mut Streams,
+    permissions: &DevicePermissions,
 ) -> bool {
     let table = &streams.table;
     match message {
         ControlMessage::OpenStream { value } => {
+            if !permissions.permits_action(DeviceAction::View) {
+                sender.send(ControlMessage::Error { message: text("error.permission_denied", &[]) });
+                return true;
+            }
             let settings = server.settings.read().unwrap().clone();
             let selected = match settings
                 .codec
@@ -347,6 +456,12 @@ fn handle_stream_message(
                 sender.send(ControlMessage::Error { message: text("error.window_unavailable", &[]) });
                 return true;
             };
+            if let Some(bundle_id) = info.bundle_id.as_deref()
+                && !permissions.permits_app(bundle_id)
+            {
+                sender.send(ControlMessage::Error { message: text("error.permission_denied", &[]) });
+                return true;
+            }
             if let (Source::Window(_), Some(watcher)) = (source, &streams.auto_open) {
                 watcher.book.lock().unwrap().undecline(value.window_id);
             }
@@ -441,6 +556,9 @@ fn handle_stream_message(
             }
         }
         ControlMessage::Input { stream_id, event } => {
+            if !permissions.permits_action(DeviceAction::Control) {
+                return true;
+            }
             if let (Some(position), Some(controls)) = (event_position(event), &streams.controls) {
                 controls.note_pointer_input(*stream_id, position);
             }
@@ -451,13 +569,17 @@ fn handle_stream_message(
             }
         }
         ControlMessage::ProbeDragOut { stream_id, drag_id, position } => {
-            let is_allowed = server.settings.read().unwrap().allows_file_transfer;
+            let is_allowed = server.settings.read().unwrap().allows_file_transfer
+                && permissions.permits_action(DeviceAction::FileTransfer);
             match (is_allowed, table.with(*stream_id, |stream| stream.source()), &streams.injector) {
                 (true, Some(target), Some(injector)) => injector.probe_drag_out(target, *drag_id, *position),
                 _ => sender.send(ControlMessage::DragOutOffer { drag_id: *drag_id, items: None }),
             }
         }
         ControlMessage::RequestDragOut { drag_id } => {
+            if !permissions.permits_action(DeviceAction::FileTransfer) {
+                return true;
+            }
             if let (Some(injector), Some(transfers)) = (&streams.injector, &streams.transfers) {
                 let (offers, drag_id) = (transfers.offers(), *drag_id);
                 injector.request_drag_out(
@@ -476,6 +598,13 @@ fn handle_stream_message(
             }
         }
         ControlMessage::RequestScreenshot { stream_id, request_id } => {
+            if !permissions.permits_action(DeviceAction::View) {
+                sender.send(ControlMessage::ScreenshotFailed {
+                    request_id: *request_id,
+                    reason: text("error.permission_denied", &[]),
+                });
+                return true;
+            }
             match (table.with(*stream_id, |stream| stream.source()), &streams.transfers) {
                 (Some(source), Some(transfers)) => {
                     take_screenshot(source, *request_id, transfers.offers(), sender.clone())
@@ -493,6 +622,9 @@ fn handle_stream_message(
             }
         }
         ControlMessage::FocusWindow { stream_id } => {
+            if !permissions.permits_action(DeviceAction::Control) {
+                return true;
+            }
             if let Some(controls) = &streams.controls {
                 controls.note_chosen(*stream_id);
             }
@@ -502,16 +634,31 @@ fn handle_stream_message(
             }
         }
         ControlMessage::RequestMenuBar { stream_id } => {
+            if !permissions.permits_action(DeviceAction::View) {
+                return true;
+            }
             if let Some(injector) = &streams.injector {
                 injector.request_menu_bar(*stream_id);
             }
         }
         ControlMessage::RefreshMenu { stream_id, path } | ControlMessage::PressMenuItem { stream_id, path } => {
+            let is_press = matches!(message, ControlMessage::PressMenuItem { .. });
+            let required = if is_press { DeviceAction::Control } else { DeviceAction::View };
+            if !permissions.permits_action(required) {
+                return true;
+            }
             if let Some(injector) = &streams.injector {
-                injector.menu(*stream_id, path.clone(), matches!(message, ControlMessage::PressMenuItem { .. }));
+                injector.menu(*stream_id, path.clone(), is_press);
             }
         }
         ControlMessage::RequestElements { stream_id, request_id, query } => {
+            if !permissions.permits_action(DeviceAction::View) {
+                sender.send(ControlMessage::ElementsFailed {
+                    request_id: *request_id,
+                    reason: text("error.permission_denied", &[]),
+                });
+                return true;
+            }
             match (table.with(*stream_id, |stream| stream.source()), &streams.injector) {
                 (Some(target), Some(injector)) => injector.elements(*stream_id, *request_id, target, query.clone()),
                 _ => sender.send(ControlMessage::ElementsFailed {
@@ -528,6 +675,13 @@ fn handle_stream_message(
             });
         }
         ControlMessage::PerformElementAction { stream_id, request_id, generation, element_id, action } => {
+            if !permissions.permits_action(DeviceAction::Control) {
+                sender.send(ControlMessage::ElementActionResult {
+                    request_id: *request_id,
+                    error: Some(text("error.permission_denied", &[])),
+                });
+                return true;
+            }
             match (table.with(*stream_id, |stream| (stream.focus(), stream.source())), &streams.injector) {
                 (Some((focus, target)), Some(injector)) => {
                     injector.element_action(*stream_id, *request_id, focus, target, *generation, *element_id, action.clone());
@@ -539,9 +693,15 @@ fn handle_stream_message(
             }
         }
         ControlMessage::ResizeWindow { stream_id, size } => {
+            if !permissions.permits_action(DeviceAction::Control) {
+                return true;
+            }
             table.with(*stream_id, |stream| stream.resize(*size));
         }
         ControlMessage::SetWindowMinimized { stream_id, is_minimized } => {
+            if !permissions.permits_action(DeviceAction::Control) {
+                return true;
+            }
             let state = session_state::current();
             if !*is_minimized && !state.accepts_input() {
                 return true;
@@ -549,6 +709,9 @@ fn handle_stream_message(
             table.with(*stream_id, |stream| stream.set_minimized(*is_minimized));
         }
         ControlMessage::CloseWindow { stream_id } => {
+            if !permissions.permits_action(DeviceAction::Control) {
+                return true;
+            }
             table.with(*stream_id, |stream| stream.close_window());
         }
         ControlMessage::FrameAck { stream_id, frame_sequence } => {
@@ -607,49 +770,83 @@ fn no_widget_pictures(request: &dm_protocol::WidgetPictureRequest) -> ControlMes
     ControlMessage::WidgetPictures { value: dm_protocol::WidgetPictures { generation: 0, pictures } }
 }
 
-fn handle(message: ControlMessage, sender: &Outbox, requests: &Sender<Request>) {
+fn handle(message: ControlMessage, sender: &Outbox, requests: &Sender<Request>, permissions: &DevicePermissions) {
     let reply = match message {
         ControlMessage::Ping { client_time } => {
             Some(ControlMessage::Pong { client_time, server_time: clock::now_ns() })
         }
         ControlMessage::ListWindows {} => {
-            let _ = requests.send(Request::ListWindows);
-            None
+            if !permissions.permits_action(DeviceAction::View) {
+                Some(ControlMessage::WindowList { value: Vec::new() })
+            } else {
+                let _ = requests.send(Request::ListWindows { permissions: permissions.clone() });
+                None
+            }
         }
         ControlMessage::RequestThumbnail { window_id, max_pixel_size } => {
-            let max_pixel_size = dm_core::encoding_policy::thumbnail_pixel_size(max_pixel_size) as u32;
-            let _ = requests.send(Request::Thumbnail { window_id, max_pixel_size });
+            if permissions.permits_action(DeviceAction::View) {
+                let max_pixel_size = dm_core::encoding_policy::thumbnail_pixel_size(max_pixel_size) as u32;
+                let _ = requests.send(Request::Thumbnail { window_id, max_pixel_size });
+            }
             None
         }
         ControlMessage::CloseRemoteWindow { window_id } => {
-            let _ = requests.send(Request::CloseWindow { window_id });
-            None
+            if !permissions.permits_action(DeviceAction::Control) {
+                Some(ControlMessage::Error { message: text("error.permission_denied", &[]) })
+            } else {
+                let _ = requests.send(Request::CloseWindow { window_id });
+                None
+            }
         }
         ControlMessage::ListApps {} => {
-            let _ = requests.send(Request::ListApps);
-            None
+            if !permissions.permits_action(DeviceAction::View) {
+                Some(ControlMessage::AppList { value: Vec::new() })
+            } else {
+                let _ = requests.send(Request::ListApps { permissions: permissions.clone() });
+                None
+            }
         }
         ControlMessage::LaunchApp { bundle_id } => {
-            let _ = requests.send(Request::LaunchApp { bundle_id });
-            None
+            if !permissions.permits_action(DeviceAction::Launch) || !permissions.permits_app(&bundle_id) {
+                Some(ControlMessage::Error { message: text("error.permission_denied", &[]) })
+            } else {
+                let _ = requests.send(Request::LaunchApp { bundle_id, permissions: permissions.clone() });
+                None
+            }
         }
         ControlMessage::QuitApp { bundle_id } => {
-            let _ = requests.send(Request::QuitApp { bundle_id });
-            None
+            if !permissions.permits_action(DeviceAction::Control) {
+                Some(ControlMessage::Error { message: text("error.permission_denied", &[]) })
+            } else {
+                let _ = requests.send(Request::QuitApp { bundle_id });
+                None
+            }
         }
         ControlMessage::RequestAppIcon { bundle_id } => {
-            let _ = requests.send(Request::AppIcon { bundle_id });
+            if permissions.permits_action(DeviceAction::View) {
+                let _ = requests.send(Request::AppIcon { bundle_id });
+            }
             None
         }
         ControlMessage::OpenNotification { id, app_id } => {
-            let _ = requests.send(Request::OpenNotification { id, app_id });
-            None
+            if !permissions.permits_action(DeviceAction::Control) {
+                Some(ControlMessage::NotificationOpened { id, window_id: None })
+            } else {
+                let _ = requests.send(Request::OpenNotification { id, app_id });
+                None
+            }
         }
         // Windows 11 has no desktop widgets (only the Widgets board), so the server lists none and pictures none (G-102).
         // It does not offer the `widgets` capability either; these answers keep a client that asks anyway connected.
         ControlMessage::ListWidgets {} => Some(no_widgets()),
         ControlMessage::RequestWidgetPictures { value } => Some(no_widget_pictures(&value)),
-        ControlMessage::UnlockScreen { .. } => Some(ControlMessage::Error { message: text("error.unlock", &[]) }),
+        ControlMessage::UnlockScreen { .. } => {
+            if !permissions.permits_action(DeviceAction::Control) {
+                Some(ControlMessage::Error { message: text("error.permission_denied", &[]) })
+            } else {
+                Some(ControlMessage::Error { message: text("error.unlock", &[]) })
+            }
+        }
         // `SetKeyboardType` (protocol 26) is left to this arm on purpose: the Windows server types virtual keys and scan
         // codes, not a layout of its own, so the keyboard type of the client's keyboard means nothing here.
         // Other stream messages without streams: nothing to do.
@@ -661,13 +858,23 @@ fn handle(message: ControlMessage, sender: &Outbox, requests: &Sender<Request>) 
 }
 
 /// Lets a client in with the pairing code or the six digits "Pair with Code" shows (G-94); `Ok(true)` for the latter.
-/// Neither code is ever logged.
-fn check_hello(server: &Server, hello: &Hello, peer: SocketAddr) -> Result<bool, String> {
+/// Neither code is ever logged. Cryptographically identified revoked devices are refused immediately.
+fn check_hello(
+    server: &Server,
+    hello: &Hello,
+    peer: SocketAddr,
+    peer_identity: Option<&PeerIdentity>,
+) -> Result<bool, String> {
     if hello.protocol_version != PROTOCOL_VERSION {
         return Err(text(
             "error.protocol",
             &[("server", PROTOCOL_VERSION.to_string()), ("client", hello.protocol_version.to_string())],
         ));
+    }
+    if let Some(identity) = peer_identity
+        && server.trusted_devices.read().unwrap().is_revoked(&identity.device_id)
+    {
+        return Err(text("error.device_revoked", &[]));
     }
     // Any program of the user can read the pairing code and connect from this PC; it could then answer User Account Control
     // prompts for itself (W-136, the user's decision).
@@ -785,11 +992,11 @@ fn start_worker(server: Arc<Server>, sender: Outbox) -> Sender<Request> {
         for request in receiver {
             #[cfg(test)]
             if server.registry.lock().unwrap().test_process_id.is_some()
-                && matches!(&request, Request::ListApps | Request::LaunchApp { .. } | Request::QuitApp { .. } | Request::AppIcon { .. } | Request::OpenNotification { .. })
+                && matches!(&request, Request::ListApps { .. } | Request::LaunchApp { .. } | Request::QuitApp { .. } | Request::AppIcon { .. } | Request::OpenNotification { .. })
             {
                 // The live codec fixture offers only its synthetic sample windows, never installed applications.
                 apps.clear();
-                if matches!(&request, Request::ListApps) {
+                if matches!(&request, Request::ListApps { .. }) {
                     sender.send(ControlMessage::AppList { value: vec![] });
                 } else if !matches!(&request, Request::AppIcon { .. }) {
                     sender.send(ControlMessage::Error { message: "application operations disabled in codec QA".into() });
@@ -797,8 +1004,15 @@ fn start_worker(server: Arc<Server>, sender: Outbox) -> Sender<Request> {
                 continue;
             }
             match request {
-                Request::ListWindows => {
-                    let windows = server.registry.lock().unwrap().list();
+                Request::ListWindows { permissions } => {
+                    let windows: Vec<WindowInfo> = server
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .list()
+                        .into_iter()
+                        .filter(|w| w.bundle_id.as_deref().is_none_or(|id| permissions.permits_app(id)))
+                        .collect();
                     sender.send(ControlMessage::WindowList { value: windows });
                 }
                 Request::Thumbnail { window_id, max_pixel_size } => {
@@ -815,12 +1029,19 @@ fn start_worker(server: Arc<Server>, sender: Outbox) -> Sender<Request> {
                     let windows = server.registry.lock().unwrap().list();
                     sender.send(ControlMessage::WindowList { value: windows });
                 }
-                Request::ListApps => {
+                Request::ListApps { permissions } => {
                     let windows = server.registry.lock().unwrap().list();
-                    apps = apps::list(&windows);
+                    apps = apps::list(&windows)
+                        .into_iter()
+                        .filter(|app| permissions.permits_app(&app.identity.id))
+                        .collect();
                     sender.send(ControlMessage::AppList { value: apps.iter().map(App::launchable).collect() });
                 }
-                Request::LaunchApp { bundle_id } => {
+                Request::LaunchApp { bundle_id, permissions } => {
+                    if !permissions.permits_app(&bundle_id) {
+                        sender.send(ControlMessage::Error { message: text("error.permission_denied", &[]) });
+                        continue;
+                    }
                     let windows = server.registry.lock().unwrap().list();
                     apps = apps::list(&windows);
                     match apps.iter().find(|app| app.identity.id == bundle_id) {
@@ -918,13 +1139,45 @@ fn open_notification(server: Arc<Server>, sender: Outbox, id: u32, app_id: Optio
 enum ReadError {
     Io(io::Error),
     Frame(FrameError),
+    Crypto(SecureChannelError),
 }
 
-fn read_message(reader: &mut TcpStream) -> Result<WireMessage, ReadError> {
-    let mut header = [0u8; HEADER_SIZE];
-    reader.read_exact(&mut header).map_err(ReadError::Io)?;
-    let (kind, length) = dm_protocol::parse_header(&header).map_err(ReadError::Frame)?;
-    let mut payload = vec![0u8; length];
-    reader.read_exact(&mut payload).map_err(ReadError::Io)?;
-    dm_protocol::decode(kind, &payload).map_err(ReadError::Frame)
+fn read_message(
+    reader: &mut TransportReader<TcpStream>,
+    pending_header: &mut Option<[u8; HEADER_SIZE]>,
+) -> Result<WireMessage, ReadError> {
+    match reader {
+        TransportReader::Plain(stream) => {
+            let header = match pending_header.take() {
+                Some(header) => header,
+                None => {
+                    let mut header = [0u8; HEADER_SIZE];
+                    stream.read_exact(&mut header).map_err(ReadError::Io)?;
+                    header
+                }
+            };
+            let (kind, length) = dm_protocol::parse_header(&header).map_err(ReadError::Frame)?;
+            let mut payload = vec![0u8; length];
+            stream.read_exact(&mut payload).map_err(ReadError::Io)?;
+            dm_protocol::decode(kind, &payload).map_err(ReadError::Frame)
+        }
+        TransportReader::Encrypted(enc) => {
+            let frame = enc.read_record().map_err(|error| match error {
+                SecureChannelError::Io(io_err) => ReadError::Io(io_err),
+                other => ReadError::Crypto(other),
+            })?;
+            if frame.len() < HEADER_SIZE {
+                return Err(ReadError::Io(io::ErrorKind::UnexpectedEof.into()));
+            }
+            let header: [u8; HEADER_SIZE] = frame[..HEADER_SIZE].try_into().unwrap();
+            let (kind, length) = dm_protocol::parse_header(&header).map_err(ReadError::Frame)?;
+            if frame.len() != HEADER_SIZE + length {
+                return Err(ReadError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "decrypted record length does not match frame header",
+                )));
+            }
+            dm_protocol::decode(kind, &frame[HEADER_SIZE..]).map_err(ReadError::Frame)
+        }
+    }
 }

@@ -16,7 +16,9 @@ struct DeskMeltClientApp: App {
 
     init() {
         _ = AppUpdateController.shared  // Starts the scheduled update checks.
-        let manager = ConnectionManager(platform: MacClientPlatform(), iconCache: AppIconCache())
+        let identity = DeviceIdentity.loadOrCreate(account: "client")
+        let manager = ConnectionManager(platform: MacClientPlatform(), iconCache: AppIconCache(),
+                                        deviceIdentity: identity, requireEncryption: true)
         _manager = State(initialValue: manager)
         PairingLinkPrompt.shared.manager = manager
         DockProxyManager.shared.start(manager: manager)

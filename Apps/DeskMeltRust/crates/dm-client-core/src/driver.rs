@@ -10,7 +10,7 @@
 //! refused by the server at `hello` anyway); the callback hears of it as `DriverEvent::Log`.
 
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -18,6 +18,11 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use dm_core::device_identity::DeviceIdentity;
+use dm_core::secure_channel::{
+    EncryptedReader, EncryptedWriter, HandshakeOutcome, SecureChannelError, TransportReader, TransportWriter,
+    client_handshake,
+};
 use dm_protocol::{
     AudioPacket, ControlMessage, FrameError, HEADER_SIZE, VideoPacket, WireMessage, decode, encode, parse_header,
 };
@@ -40,19 +45,35 @@ pub enum DriverEvent {
     Changed,
     /// Something worth a log line (a message that is not understood, a failed write).
     Log(String),
+    /// The server's Ed25519 identity was cryptographically verified during the `EAPP\x01` handshake; pin it on first trust.
+    PeerVerified {
+        server_device_id: String,
+        server_public_key_hex: String,
+        server_fingerprint: String,
+    },
 }
 
-#[derive(Clone, Copy, Debug)]
+/// Client-side cryptographic identity and optional pinned server key for `EAPP\x01` encrypted transport.
+#[derive(Clone, Debug)]
+pub struct SecureClientConfig {
+    pub identity: DeviceIdentity,
+    /// Pinned 32-byte Ed25519 server public key (`None` on first connection; verified strictly on reconnect).
+    pub pinned_server_public_key: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Debug)]
 pub struct DriverConfig {
     /// Acknowledge each video packet as it arrives (the probe has no decoder). The client acknowledges from its decoder
     /// instead (`Handle::send_control`): the server limits unacknowledged frames and measures queueing from the acks.
     pub acknowledges_video: bool,
     pub connect_timeout: Duration,
+    /// When `Some`, performs the `EAPP\x01` mutually authenticated encrypted handshake before sending `Hello`.
+    pub secure: Option<SecureClientConfig>,
 }
 
 impl Default for DriverConfig {
     fn default() -> Self {
-        Self { acknowledges_video: false, connect_timeout: Duration::from_secs(10) }
+        Self { acknowledges_video: false, connect_timeout: Duration::from_secs(10), secure: None }
     }
 }
 
@@ -70,7 +91,7 @@ enum Message {
 }
 
 enum NetEvent {
-    Opened(TcpStream),
+    Opened { stream: TcpStream, secure: Option<Box<HandshakeOutcome>> },
     Frame(Box<WireMessage>),
     Closed(Option<String>),
 }
@@ -212,7 +233,7 @@ impl Worker {
             Message::Net { connection, event } => {
                 if self.active.as_ref().map(|active| active.id) != Some(connection) {
                     // A connection that was replaced or cancelled.
-                    if let NetEvent::Opened(stream) = event {
+                    if let NetEvent::Opened { stream, .. } = event {
                         let _ = stream.shutdown(Shutdown::Both);
                     }
                     return;
@@ -225,7 +246,7 @@ impl Worker {
 
     fn net_event(&mut self, event: NetEvent) {
         match event {
-            NetEvent::Opened(stream) => {
+            NetEvent::Opened { stream, secure } => {
                 let _ = stream.set_nodelay(true);
                 // The same values as the Mac client's (P-tcp-keepalive, W-109): without an interval socket2 passes 0 ms to Windows.
                 use dm_core::tcp_keepalive::{IDLE, INTERVAL, PROBES};
@@ -235,8 +256,22 @@ impl Worker {
                 let (frames, queue) = mpsc::channel::<Vec<u8>>();
                 match (stream.try_clone(), stream.try_clone()) {
                     (Ok(for_writer), Ok(for_reader)) => {
-                        spawn_writer(for_writer, queue);
-                        spawn_reader(for_reader, active.id, active.closing.clone(), self.sender.clone());
+                        let (writer, reader) = match secure {
+                            Some(outcome) => {
+                                (self.on_event)(DriverEvent::PeerVerified {
+                                    server_device_id: outcome.peer_device_id,
+                                    server_public_key_hex: outcome.peer_public_key_hex,
+                                    server_fingerprint: outcome.peer_fingerprint,
+                                });
+                                (
+                                    TransportWriter::Encrypted(EncryptedWriter::new(for_writer, outcome.send_key)),
+                                    TransportReader::Encrypted(EncryptedReader::new(for_reader, outcome.recv_key)),
+                                )
+                            }
+                            None => (TransportWriter::Plain(for_writer), TransportReader::Plain(for_reader)),
+                        };
+                        spawn_writer(writer, queue);
+                        spawn_reader(reader, active.id, active.closing.clone(), self.sender.clone());
                         active.socket = Some(stream);
                         active.writer = Some(frames);
                         self.connection.transport_ready();
@@ -306,12 +341,30 @@ impl Worker {
         let id = self.next_connection;
         self.active = Some(Active { id, socket: None, writer: None, closing: Arc::new(AtomicBool::new(false)) });
         let (host, port) = (self.connection.host().to_string(), self.connection.port());
-        let (sender, timeout) = (self.sender.clone(), self.config.connect_timeout);
+        let (sender, timeout, secure) = (self.sender.clone(), self.config.connect_timeout, self.config.secure.clone());
         thread::Builder::new()
             .name("deskmelt-connect".into())
             .spawn(move || {
                 let event = match open(&host, port, timeout) {
-                    Ok(stream) => NetEvent::Opened(stream),
+                    Ok(mut stream) => {
+                        if let Some(sec) = secure {
+                            let _ = stream.set_read_timeout(Some(timeout));
+                            let _ = stream.set_write_timeout(Some(timeout));
+                            match client_handshake(&mut stream, &sec.identity, sec.pinned_server_public_key.as_ref()) {
+                                Ok(outcome) => {
+                                    let _ = stream.set_read_timeout(None);
+                                    let _ = stream.set_write_timeout(None);
+                                    NetEvent::Opened { stream, secure: Some(Box::new(outcome)) }
+                                }
+                                Err(error) => {
+                                    let _ = stream.shutdown(Shutdown::Both);
+                                    NetEvent::Closed(Some(error.to_string()))
+                                }
+                            }
+                        } else {
+                            NetEvent::Opened { stream, secure: None }
+                        }
+                    }
                     Err(error) => NetEvent::Closed(Some(error.to_string())),
                 };
                 let _ = sender.send(Message::Net { connection: id, event });
@@ -367,14 +420,14 @@ fn open(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
     Err(last)
 }
 
-fn spawn_writer(mut stream: TcpStream, frames: Receiver<Vec<u8>>) {
+fn spawn_writer(mut writer: TransportWriter<TcpStream>, frames: Receiver<Vec<u8>>) {
     thread::Builder::new()
         .name("deskmelt-writer".into())
         .spawn(move || {
             for frame in frames {
-                if stream.write_all(&frame).is_err() {
+                if writer.write_frame(&frame).is_err() {
                     // The reader sees the end of the connection and reports it.
-                    let _ = stream.shutdown(Shutdown::Both);
+                    let _ = writer.get_ref().shutdown(Shutdown::Both);
                     return;
                 }
             }
@@ -386,13 +439,13 @@ fn spawn_writer(mut stream: TcpStream, frames: Receiver<Vec<u8>>) {
 /// but not on Windows (found on the Windows PC: a disconnect never completed), so the reader looks for itself.
 const READ_POLL: Duration = Duration::from_millis(250);
 
-fn spawn_reader(mut stream: TcpStream, connection: u64, closing: Arc<AtomicBool>, sender: Sender<Message>) {
+fn spawn_reader(mut reader: TransportReader<TcpStream>, connection: u64, closing: Arc<AtomicBool>, sender: Sender<Message>) {
     thread::Builder::new()
         .name("deskmelt-reader".into())
         .spawn(move || {
-            let _ = stream.set_read_timeout(Some(READ_POLL));
+            let _ = reader.get_ref().set_read_timeout(Some(READ_POLL));
             let reason = loop {
-                match read_frame(&mut stream, &closing) {
+                match read_frame(&mut reader, &closing) {
                     Ok(Some(frame)) => {
                         let message = Message::Net { connection, event: NetEvent::Frame(Box::new(frame)) };
                         if sender.send(message).is_err() {
@@ -404,6 +457,7 @@ fn spawn_reader(mut stream: TcpStream, connection: u64, closing: Arc<AtomicBool>
                     Err(ReadError::End) => break None,
                     Err(ReadError::Io(error)) => break (!closing.load(Ordering::Relaxed)).then(|| error.to_string()),
                     Err(ReadError::Frame(error)) => break Some(error.to_string()),
+                    Err(ReadError::Crypto(error)) => break (!closing.load(Ordering::Relaxed)).then(|| error.to_string()),
                 }
             };
             let _ = sender.send(Message::Net { connection, event: NetEvent::Closed(reason) });
@@ -416,19 +470,48 @@ enum ReadError {
     End,
     Io(io::Error),
     Frame(FrameError),
+    Crypto(SecureChannelError),
 }
 
 /// One frame; `Ok(None)` for a control message that does not decode (unknown to this version).
-fn read_frame(stream: &mut TcpStream, closing: &AtomicBool) -> Result<Option<WireMessage>, ReadError> {
-    let mut header = [0u8; HEADER_SIZE];
-    read_exact(stream, &mut header, true, closing)?;
-    let (kind, length) = parse_header(&header).map_err(ReadError::Frame)?;
-    let mut payload = vec![0u8; length];
-    read_exact(stream, &mut payload, false, closing)?;
-    match decode(kind, &payload) {
-        Ok(message) => Ok(Some(message)),
-        Err(FrameError::Json(_)) => Ok(None),
-        Err(error) => Err(ReadError::Frame(error)),
+fn read_frame(reader: &mut TransportReader<TcpStream>, closing: &AtomicBool) -> Result<Option<WireMessage>, ReadError> {
+    match reader {
+        TransportReader::Plain(stream) => {
+            let mut header = [0u8; HEADER_SIZE];
+            read_exact(stream, &mut header, true, closing)?;
+            let (kind, length) = parse_header(&header).map_err(ReadError::Frame)?;
+            let mut payload = vec![0u8; length];
+            read_exact(stream, &mut payload, false, closing)?;
+            match decode(kind, &payload) {
+                Ok(message) => Ok(Some(message)),
+                Err(FrameError::Json(_)) => Ok(None),
+                Err(error) => Err(ReadError::Frame(error)),
+            }
+        }
+        TransportReader::Encrypted(enc) => {
+            let Some(frame) = enc.read_record_polling(closing).map_err(|error| match error {
+                SecureChannelError::Io(io_err) => ReadError::Io(io_err),
+                other => ReadError::Crypto(other),
+            })? else {
+                return Err(ReadError::End);
+            };
+            if frame.len() < HEADER_SIZE {
+                return Err(ReadError::Io(io::ErrorKind::UnexpectedEof.into()));
+            }
+            let header: [u8; HEADER_SIZE] = frame[..HEADER_SIZE].try_into().unwrap();
+            let (kind, length) = parse_header(&header).map_err(ReadError::Frame)?;
+            if frame.len() != HEADER_SIZE + length {
+                return Err(ReadError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "decrypted record length does not match frame header",
+                )));
+            }
+            match decode(kind, &frame[HEADER_SIZE..]) {
+                Ok(message) => Ok(Some(message)),
+                Err(FrameError::Json(_)) => Ok(None),
+                Err(error) => Err(ReadError::Frame(error)),
+            }
+        }
     }
 }
 

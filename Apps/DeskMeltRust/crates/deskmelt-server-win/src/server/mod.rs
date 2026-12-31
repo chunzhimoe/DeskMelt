@@ -18,7 +18,10 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use dm_core::device_identity::DeviceIdentity;
+use dm_core::device_permissions::{DeviceAction, DevicePermissions, TrustedDeviceRecord, TrustedDeviceStore};
 use dm_protocol::ControlMessage;
 
 use uuid::Uuid;
@@ -26,7 +29,7 @@ use uuid::Uuid;
 pub use listener::listen;
 use outbox::Outbox;
 
-use crate::config::{InstanceArguments, Settings};
+use crate::config::{self, InstanceArguments, Settings};
 use crate::win::catalog::Registry;
 use crate::win::{credential, network_auth};
 
@@ -60,6 +63,12 @@ pub struct Server {
     listening_port: u16,
     /// Optional explicit IP address the listener bound to (unchanged until restart).
     listening_bind: Option<IpAddr>,
+    /// Persistent Ed25519 identity of this server instance (seed stored in Windows Credential Manager).
+    pub device_identity: DeviceIdentity,
+    /// Path to `trusted_devices.json` beside `settings.json`.
+    pub trusted_devices_path: PathBuf,
+    /// Paired/revoked client devices and their per-device RBAC permissions.
+    pub trusted_devices: RwLock<TrustedDeviceStore>,
     pub authorizer: network_auth::NetworkAuthorizer,
     pub registry: Mutex<Registry>,
     /// The latest operation of any client on each app, for opening the windows an operation brought up (W-126).
@@ -69,8 +78,8 @@ pub struct Server {
     clients: AtomicUsize,
     /// Only connections past authentication; TCP availability probes must not create power demand.
     authenticated_clients: AtomicUsize,
-    /// Connections past hello, which get the clipboard (and other news for every client).
-    listeners: Mutex<HashMap<u64, Outbox>>,
+    /// Connections past hello: listener_id -> (optional cryptographic peer device_id, Outbox).
+    listeners: Mutex<HashMap<u64, (Option<String>, Outbox)>>,
     next_listener: AtomicU64,
     /// The listeners whose clients asked for notifications (protocol 18).
     notification_listeners: Mutex<HashSet<u64>>,
@@ -81,6 +90,9 @@ pub struct Server {
 impl Server {
     pub fn new(arguments: InstanceArguments, settings_path: PathBuf, settings: Settings, encoding_capabilities: crate::encoding::Capabilities) -> Self {
         let pairing_code = credential::pairing_code(arguments.folder_name());
+        let device_identity = credential::device_identity(arguments.folder_name());
+        let trusted_devices_path = config::trusted_devices_path(&settings_path);
+        let trusted_devices = TrustedDeviceStore::load(&trusted_devices_path);
         let listening_port = arguments.port.unwrap_or_else(|| settings.effective_port());
         let listening_bind = arguments.bind.or_else(|| settings.parsed_bind_address().ok().flatten());
         Self {
@@ -95,6 +107,9 @@ impl Server {
             computer_name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into()),
             listening_port,
             listening_bind,
+            device_identity,
+            trusted_devices_path,
+            trusted_devices: RwLock::new(trusted_devices),
             authorizer: network_auth::NetworkAuthorizer::default(),
             registry: Mutex::new(Registry::default()),
             operations: Arc::default(),
@@ -154,10 +169,10 @@ impl Server {
         crate::settings_form::save_settings(&mut settings, updated, &self.settings_path)
     }
 
-    fn add_listener(&self, outbox: Outbox) -> u64 {
+    fn add_listener(&self, device_id: Option<String>, outbox: Outbox) -> u64 {
         let id = self.next_listener.fetch_add(1, Ordering::Relaxed);
         let mut listeners = self.listeners.lock().unwrap();
-        listeners.insert(id, outbox);
+        listeners.insert(id, (device_id, outbox));
         self.authenticated_clients.store(listeners.len(), Ordering::Release);
         id
     }
@@ -169,6 +184,105 @@ impl Server {
             self.authenticated_clients.store(listeners.len(), Ordering::Release);
         }
         self.notification_listeners.lock().unwrap().remove(&id);
+    }
+
+    /// Resolves effective RBAC permissions for a session. Returns `None` if a cryptographic device has been revoked
+    /// or removed from the trusted registry.
+    pub fn permissions_for(&self, device_id: Option<&str>) -> Option<DevicePermissions> {
+        let Some(device_id) = device_id else {
+            return Some(DevicePermissions::full_access());
+        };
+        let store = self.trusted_devices.read().unwrap();
+        let record = store.get(device_id)?;
+        (!record.revoked).then(|| record.permissions.clone())
+    }
+
+    /// Registers a newly paired device (or updates `last_seen` if already trusted) and persists `trusted_devices.json`.
+    pub fn record_trusted_device(&self, device_id: &str, public_key_hex: &str, device_name: &str) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let mut store = self.trusted_devices.write().unwrap();
+        if store.is_trusted(device_id) {
+            store.touch_last_seen(device_id, now, Some(device_name));
+        } else {
+            store.trust_device(
+                device_id.to_string(),
+                public_key_hex.to_string(),
+                device_name.to_string(),
+                now,
+                DevicePermissions::full_access(),
+            );
+        }
+        if let Err(error) = store.save(&self.trusted_devices_path) {
+            crate::log!("cannot save trusted devices: {error}");
+        }
+    }
+
+    /// Updates per-device RBAC permissions and persists `trusted_devices.json`.
+    pub fn update_device_permissions(&self, device_id: &str, permissions: DevicePermissions) -> bool {
+        let mut store = self.trusted_devices.write().unwrap();
+        if !store.update_permissions(device_id, permissions) {
+            return false;
+        }
+        if let Err(error) = store.save(&self.trusted_devices_path) {
+            crate::log!("cannot save trusted devices: {error}");
+        }
+        true
+    }
+
+    /// Revokes `device_id`, persists the registry, AND immediately closes all active sessions for that device.
+    pub fn revoke_device(&self, device_id: &str) -> bool {
+        let changed = {
+            let mut store = self.trusted_devices.write().unwrap();
+            let changed = store.revoke(device_id);
+            if changed
+                && let Err(error) = store.save(&self.trusted_devices_path)
+            {
+                crate::log!("cannot save trusted devices: {error}");
+            }
+            changed
+        };
+        if changed {
+            self.disconnect_device(device_id);
+        }
+        changed
+    }
+
+    /// Permanently deletes `device_id`, persists the registry, AND immediately closes all active sessions for it.
+    pub fn remove_device(&self, device_id: &str) -> bool {
+        let changed = {
+            let mut store = self.trusted_devices.write().unwrap();
+            let changed = store.remove(device_id);
+            if changed
+                && let Err(error) = store.save(&self.trusted_devices_path)
+            {
+                crate::log!("cannot save trusted devices: {error}");
+            }
+            changed
+        };
+        if changed {
+            self.disconnect_device(device_id);
+        }
+        changed
+    }
+
+    /// Snapshot of all registered devices for the Settings UI.
+    pub fn trusted_device_list(&self) -> Vec<TrustedDeviceRecord> {
+        self.trusted_devices.read().unwrap().devices().to_vec()
+    }
+
+    /// Immediately closes every active authenticated session belonging to `device_id`.
+    pub fn disconnect_device(&self, device_id: &str) {
+        let to_close: Vec<Outbox> = self
+            .listeners
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|(peer_id, _)| peer_id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(device_id)))
+            .map(|(_, outbox)| outbox.clone())
+            .collect();
+        for outbox in to_close {
+            outbox.close();
+        }
     }
 
     /// The client of `listener` asked for notifications, or no longer wants them.
@@ -192,8 +306,10 @@ impl Server {
             return;
         }
         let wanting = self.notification_listeners.lock().unwrap();
-        for (id, outbox) in self.listeners.lock().unwrap().iter() {
-            if wanting.contains(id) {
+        for (id, (peer_id, outbox)) in self.listeners.lock().unwrap().iter() {
+            if wanting.contains(id)
+                && self.permissions_for(peer_id.as_deref()).is_some_and(|p| p.permits_action(DeviceAction::View))
+            {
                 outbox.send(message.clone());
             }
         }
@@ -203,9 +319,15 @@ impl Server {
         !self.listeners.lock().unwrap().is_empty()
     }
 
-    /// Sends a message to every connection past hello.
+    /// Sends a message to every connection past hello, enforcing Clipboard RBAC for clipboard broadcasts.
     pub fn broadcast(&self, message: ControlMessage) {
-        for outbox in self.listeners.lock().unwrap().values() {
+        let is_clipboard = matches!(&message, ControlMessage::Clipboard { .. });
+        for (peer_id, outbox) in self.listeners.lock().unwrap().values() {
+            if is_clipboard
+                && !self.permissions_for(peer_id.as_deref()).is_some_and(|p| p.permits_action(DeviceAction::Clipboard))
+            {
+                continue;
+            }
             outbox.send(message.clone());
         }
     }
@@ -233,6 +355,11 @@ pub(crate) mod integration_tests {
     // Construct the server without Credential Manager or the user's settings file.
     pub(crate) fn test_server() -> Arc<Server> {
         let name = format!("test-{}", Uuid::new_v4());
+        let settings_path = std::env::temp_dir().join(format!("deskmelt-test-{}", Uuid::new_v4()));
+        let trusted_devices_path = config::trusted_devices_path(&settings_path);
+        let mut settings = Settings::default();
+        // Existing loopback unit tests speak plaintext directly; encrypted sessions are covered in dedicated tests.
+        settings.require_encryption = false;
         Arc::new(Server {
             encoding_capabilities: crate::encoding::Capabilities {
                 gpu_name: None,
@@ -243,8 +370,8 @@ pub(crate) mod integration_tests {
                 needs_size_multiple_of_four: false,
             },
             arguments: InstanceArguments { instance: Some(name), port: Some(0), bind: None, suppress_welcome: true },
-            settings_path: std::env::temp_dir().join(format!("deskmelt-test-{}", Uuid::new_v4())),
-            settings: RwLock::new(Settings::default()),
+            settings_path,
+            settings: RwLock::new(settings),
             pairing_code: RwLock::new("ABCDEFGH".into()),
             one_time_code: Default::default(),
             instance_id: Uuid::new_v4(),
@@ -252,6 +379,9 @@ pub(crate) mod integration_tests {
             computer_name: "Test".into(),
             listening_port: 0,
             listening_bind: None,
+            device_identity: DeviceIdentity::from_seed([0x55u8; 32]),
+            trusted_devices_path,
+            trusted_devices: RwLock::new(TrustedDeviceStore::default()),
             authorizer: network_auth::NetworkAuthorizer::default(),
             registry: Mutex::new(Registry::default()),
             operations: Arc::default(),
@@ -464,9 +594,9 @@ pub(crate) mod integration_tests {
         let (stream, _) = listener.accept().unwrap();
         server.clients.store(1, Ordering::Relaxed);
         assert!(!server.has_authenticated_clients());
-        let outbox = Outbox { stream: Arc::new(Mutex::new(stream)) };
-        let first = server.add_listener(outbox.clone());
-        let second = server.add_listener(outbox);
+        let outbox = Outbox::plain(stream);
+        let first = server.add_listener(None, outbox.clone());
+        let second = server.add_listener(None, outbox);
         assert!(server.has_authenticated_clients());
         server.remove_listener(first);
         assert!(server.has_authenticated_clients(), "one authenticated listener remains");

@@ -106,6 +106,10 @@ public final class HostConnection: Identifiable {
     @ObservationIgnored private let platform: any ClientPlatform
     @ObservationIgnored private let settings: ClientSettings
     @ObservationIgnored private let servers: SavedServerStore
+    @ObservationIgnored private let deviceIdentity: DeviceIdentity?
+    @ObservationIgnored private let requireEncryption: Bool
+    /// Verified remote server identity from `SecureChannel` (nil on legacy plaintext connections).
+    public private(set) var peerIdentity: SecurePeerInfo?
     @ObservationIgnored private var connection: MessageConnection {
         didSet { connectionBox.set(connection) }
     }
@@ -288,13 +292,16 @@ public final class HostConnection: Identifiable {
     /// An empty `pairingCode` uses the one saved after the last successful connection to this host.
     init(host: String, port: UInt16, pairingCode: String, platform: any ClientPlatform, settings: ClientSettings,
          servers: SavedServerStore, iconCache: AppIconCache? = nil,
-         displayName: String? = nil, notes: String? = nil, networkMode: String? = nil) {
+         displayName: String? = nil, notes: String? = nil, networkMode: String? = nil,
+         deviceIdentity: DeviceIdentity? = nil, requireEncryption: Bool = false) {
         self.host = host
         self.port = port
         self.platform = platform
         self.settings = settings
         self.servers = servers
         self.iconCache = iconCache
+        self.requireEncryption = requireEncryption
+        self.deviceIdentity = deviceIdentity ?? (requireEncryption ? DeviceIdentity.loadOrCreate(account: "client") : nil)
         let trimmedName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.pendingDisplayName = (trimmedName?.isEmpty == false) ? trimmedName : nil
         let trimmedNotes = notes?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -302,10 +309,22 @@ public final class HostConnection: Identifiable {
         let trimmedMode = networkMode?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.pendingNetworkMode = (trimmedMode?.isEmpty == false) ? trimmedMode : nil
         self.pairingCode = pairingCode.isEmpty ? servers.pairingCode(host: host, port: port) ?? "" : pairingCode
-        connection = MessageConnection(host: host, port: port)
+        let security: TransportSecurity = if requireEncryption, let id = self.deviceIdentity {
+            .clientEncrypted(identity: id, expectedServerPublicKeyHex: servers.pinnedServerPublicKeyHex(host: host, port: port))
+        } else {
+            .plaintext
+        }
+        connection = MessageConnection(host: host, port: port, security: security)
         connectionBox.set(connection)
         fileEndpoint = makeFileEndpoint()
         showCachedIcons()
+    }
+
+    private func makeTransportSecurity() -> TransportSecurity {
+        if requireEncryption, let id = deviceIdentity {
+            return .clientEncrypted(identity: id, expectedServerPublicKeyHex: servers.pinnedServerPublicKeyHex(host: host, port: port))
+        }
+        return .plaintext
     }
 
     /// Puts the icons kept from earlier connections where the server's own would go. An icon the server has already
@@ -677,6 +696,7 @@ public final class HostConnection: Identifiable {
     func handle(_ event: MessageConnection.Event) {
         switch event {
         case .ready:
+            peerIdentity = connection.peerIdentity
             keyboardTypeSync.helloSent(platform.keyboardType)
             send(.hello(Hello(appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?",
                               deviceName: platform.deviceName, pairingCode: pairingCode, keyboardType: platform.keyboardType,
@@ -769,7 +789,7 @@ public final class HostConnection: Identifiable {
         reconnectTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
             guard let self, !Task.isCancelled, case .reconnecting = self.state else { return }
-            let attemptConnection = MessageConnection(host: self.host, port: self.port)
+            let attemptConnection = MessageConnection(host: self.host, port: self.port, security: self.makeTransportSecurity())
             self.connection = attemptConnection
             self.connect()
             // If this attempt fails too, `.closed` arrives and the next attempt is scheduled from there.
@@ -872,8 +892,10 @@ public final class HostConnection: Identifiable {
             }
             if let code = ack.pairingCode, !code.isEmpty { pairingCode = code }
             let resolvedName = pendingDisplayName ?? ack.serverName
+            let peer = connection.peerIdentity ?? peerIdentity
             servers.record(host: host, port: port, pairingCode: pairingCode, name: resolvedName, serverID: ack.serverID,
-                           serverPlatform: ack.platform, notes: pendingNotes, networkMode: pendingNetworkMode)
+                           serverPlatform: ack.platform, notes: pendingNotes, networkMode: pendingNetworkMode,
+                           serverDeviceId: peer?.deviceID, serverPublicKeyHex: peer?.publicKeyHex)
             serverName = resolvedName
             pendingDisplayName = nil
             pendingNotes = nil

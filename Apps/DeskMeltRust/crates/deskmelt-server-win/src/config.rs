@@ -133,6 +133,10 @@ pub struct Settings {
     pub easytier_rpc_portal: Option<String>,
     /// Optional custom path to `easytier-cli.exe`.
     pub easytier_cli_path: Option<String>,
+    /// Require the `EAPP\x01` mutually authenticated encrypted channel for all connections (default `true`).
+    pub require_encryption: bool,
+    /// Allow legacy plaintext connections only from Tailscale / loopback addresses when `require_encryption` is true.
+    pub allow_legacy_plaintext_on_tailscale: bool,
 }
 
 impl Default for Settings {
@@ -157,6 +161,8 @@ impl Default for Settings {
             listen_port: DEFAULT_SERVER_PORT,
             easytier_rpc_portal: None,
             easytier_cli_path: None,
+            require_encryption: true,
+            allow_legacy_plaintext_on_tailscale: false,
         }
     }
 }
@@ -234,6 +240,11 @@ impl Settings {
 
 pub fn settings_path(base: &Path, arguments: &InstanceArguments) -> PathBuf {
     base.join(arguments.folder_name()).join("settings.json")
+}
+
+/// Path to the per-instance `trusted_devices.json` registry beside `settings.json`.
+pub fn trusted_devices_path(settings_path: &Path) -> PathBuf {
+    settings_path.with_file_name("trusted_devices.json")
 }
 
 /// Parses an optional bind address string (`None` or blank means dual-stack wildcard).

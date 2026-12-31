@@ -32,6 +32,12 @@ pub struct SavedServer {
     /// Optional network mode label (`"easytier"`, `"tailscale"`, `"lan"`, `"custom"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_mode: Option<String>,
+    /// Pinned cryptographic server device ID (`derive_device_id`), verified on reconnect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_device_id: Option<String>,
+    /// Pinned 64-char hex Ed25519 server public key (MITM protection on reconnect).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_public_key_hex: Option<String>,
 }
 
 impl SavedServer {
@@ -139,23 +145,37 @@ impl SavedServerStore {
             .servers
             .iter()
             .find(|server| server.host == host && server.port == port)
-            .map(|server| (server.notes.clone(), server.network_mode.clone()));
-        let (notes, network_mode) = previous.unwrap_or((None, None));
-        self.record_with_metadata(
-            secrets,
-            host,
-            port,
-            pairing_code,
-            name,
-            server_id,
-            server_platform,
-            now,
-            notes,
-            network_mode,
+            .map(|server| {
+                (
+                    server.notes.clone(),
+                    server.network_mode.clone(),
+                    server.server_device_id.clone(),
+                    server.server_public_key_hex.clone(),
+                )
+            });
+        let (notes, network_mode, server_device_id, server_public_key_hex) =
+            previous.unwrap_or((None, None, None, None));
+        secrets.write(&format!("{host}:{port}"), pairing_code);
+        self.servers.retain(|server| !(server.host == host && server.port == port));
+        self.servers.insert(
+            0,
+            SavedServer {
+                host: host.to_string(),
+                port,
+                name: Some(name.to_string()),
+                server_id: Some(server_id),
+                last_connected: now,
+                server_platform,
+                notes: notes.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                network_mode: network_mode.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                server_device_id,
+                server_public_key_hex,
+            },
         );
     }
 
-    /// Records a server connection with explicit optional notes and network mode metadata.
+    /// Records a server connection with explicit optional notes and network mode metadata, preserving any pinned
+    /// server cryptographic identity.
     #[allow(clippy::too_many_arguments)]
     pub fn record_with_metadata(
         &mut self,
@@ -170,6 +190,12 @@ impl SavedServerStore {
         notes: Option<String>,
         network_mode: Option<String>,
     ) {
+        let pinned = self
+            .servers
+            .iter()
+            .find(|server| server.host == host && server.port == port)
+            .map(|server| (server.server_device_id.clone(), server.server_public_key_hex.clone()));
+        let (server_device_id, server_public_key_hex) = pinned.unwrap_or((None, None));
         secrets.write(&format!("{host}:{port}"), pairing_code);
         self.servers.retain(|server| !(server.host == host && server.port == port));
         self.servers.insert(
@@ -183,8 +209,42 @@ impl SavedServerStore {
                 server_platform,
                 notes: notes.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
                 network_mode: network_mode.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                server_device_id,
+                server_public_key_hex,
             },
         );
+    }
+
+    /// Returns the pinned 64-char hex Ed25519 public key for `host:port`, if one has been trusted.
+    pub fn pinned_server_public_key_hex(&self, host: &str, port: u16) -> Option<String> {
+        self.servers
+            .iter()
+            .find(|server| server.host == host && server.port == port)
+            .and_then(|server| server.server_public_key_hex.clone())
+    }
+
+    /// Pins a verified server cryptographic identity (`device_id` + `public_key_hex`) for `host:port`.
+    pub fn pin_server_identity(&mut self, host: &str, port: u16, device_id: &str, public_key_hex: &str) {
+        if let Some(existing) = self.servers.iter_mut().find(|server| server.host == host && server.port == port) {
+            existing.server_device_id = Some(device_id.to_string());
+            existing.server_public_key_hex = Some(public_key_hex.to_string());
+        } else {
+            self.servers.insert(
+                0,
+                SavedServer {
+                    host: host.to_string(),
+                    port,
+                    name: None,
+                    server_id: None,
+                    last_connected: 0,
+                    server_platform: None,
+                    notes: None,
+                    network_mode: None,
+                    server_device_id: Some(device_id.to_string()),
+                    server_public_key_hex: Some(public_key_hex.to_string()),
+                },
+            );
+        }
     }
 
     /// Updates optional display name, notes, and network mode metadata for an existing or newly added server entry.
@@ -221,6 +281,8 @@ impl SavedServerStore {
                     server_platform: None,
                     notes,
                     network_mode,
+                    server_device_id: None,
+                    server_public_key_hex: None,
                 },
             );
         }
@@ -307,8 +369,28 @@ mod tests {
             server_platform: None,
             notes: None,
             network_mode: None,
+            server_device_id: None,
+            server_public_key_hex: None,
         };
         assert_eq!(server.display_name(), "win-pc");
+    }
+
+    #[test]
+    fn server_identity_pinning_is_optional_and_preserved_across_reconnects() {
+        let secrets = MemoryPairingCodes::default();
+        let mut store = SavedServerStore::default();
+        let pub_hex = "ab".repeat(32);
+        let dev_id = "0123456789abcdef0123456789abcdef";
+        store.pin_server_identity("10.126.126.2", 47800, dev_id, &pub_hex);
+        assert_eq!(store.pinned_server_public_key_hex("10.126.126.2", 47800).as_deref(), Some(pub_hex.as_str()));
+
+        store.record(&secrets, "10.126.126.2", 47800, "AAAA", "Box", id(3), Some(ServerPlatform::Windows), 999);
+        assert_eq!(store.servers()[0].server_device_id.as_deref(), Some(dev_id));
+        assert_eq!(store.servers()[0].server_public_key_hex.as_deref(), Some(pub_hex.as_str()));
+        let json = store.to_json();
+        assert!(json.contains("\"serverDeviceId\""));
+        assert!(json.contains("\"serverPublicKeyHex\""));
+        assert_eq!(SavedServerStore::from_json(&json), store);
     }
 
     #[test]

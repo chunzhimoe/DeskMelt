@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import DMLocalization
 import DMProtocol
+import DMTransport
 import Observation
 import ServiceManagement
 import SwiftUI
@@ -55,6 +56,10 @@ struct DeskMeltServerApp: App {
 final class ServerController {
     let config = ServerInstanceConfig.fromCommandLine()
     let settings: ServerSettings
+    let serverIdentity: DeviceIdentity
+    let trustedDeviceStore: TrustedDeviceStore
+    /// Live list of paired/trusted devices for Settings › Security.
+    private(set) var trustedDevices: [TrustedDeviceRecord] = []
     /// The "Pair with Code" window's six digits (G-94).
     let oneTimePairing = OneTimePairingDisplay()
     private(set) var listenerState: ServerListener.State = .starting
@@ -68,8 +73,13 @@ final class ServerController {
 
     init() {
         settings = ServerSettings(config: config)
+        serverIdentity = DeviceIdentity.loadOrCreate(account: "server-\(config.pairingCodeAccount)")
+        trustedDeviceStore = TrustedDeviceStore(fileURL: TrustedDeviceStore.defaultURL(instanceName: config.instanceName))
+        trustedDevices = trustedDeviceStore.allDevices()
         let listener = ServerListener(
             config: config,
+            identity: serverIdentity,
+            trustedDevices: trustedDeviceStore,
             onStateChange: { [weak self] state in Task { @MainActor in self?.listenerState = state } },
             onClientCountChange: { [weak self] count in
                 Task { @MainActor in
@@ -79,6 +89,9 @@ final class ServerController {
                     self.updateSleepPrevention()
                 }
             })
+        trustedDeviceStore.setOnChange { [weak self] in
+            Task { @MainActor in self?.reloadTrustedDevices() }
+        }
         listener.start()
         self.listener = listener
         Task { await PeerAuthorizer.shared.refreshEasyTierSubnets(force: true) }
@@ -167,5 +180,29 @@ final class ServerController {
     func copyPairingCode() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(settings.pairingCode, forType: .string)
+    }
+
+    func reloadTrustedDevices() {
+        trustedDevices = trustedDeviceStore.allDevices()
+    }
+
+    func updateDevicePermissions(deviceID: String, permissions: DevicePermissions) {
+        trustedDeviceStore.updatePermissions(deviceID: deviceID, permissions: permissions)
+        reloadTrustedDevices()
+    }
+
+    func revokeDevice(deviceID: String) {
+        trustedDeviceStore.revoke(deviceID: deviceID)
+        reloadTrustedDevices()
+    }
+
+    func unrevokeDevice(deviceID: String) {
+        trustedDeviceStore.unrevoke(deviceID: deviceID)
+        reloadTrustedDevices()
+    }
+
+    func deleteDevice(deviceID: String) {
+        trustedDeviceStore.delete(deviceID: deviceID)
+        reloadTrustedDevices()
     }
 }

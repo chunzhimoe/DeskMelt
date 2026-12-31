@@ -1,0 +1,126 @@
+{
+ "about": "Per-device RBAC permission evaluation (P-device-permissions): view, launch, control (requires allowControl && inputMode != read_only), file_transfer, clipboard, audio, plus optional allowedAppIds allowlist. Read by Swift DMTransportTests and Rust dm-core tests.",
+ "cases": [
+  {
+   "name": "full access compatible mode permits all actions",
+   "permissions": {
+    "allowView": true,
+    "allowLaunch": true,
+    "allowControl": true,
+    "allowFileTransfer": true,
+    "allowClipboard": true,
+    "allowAudio": true,
+    "inputMode": "compatible",
+    "allowedAppIds": null
+   },
+   "actions": {
+    "view": true,
+    "launch": true,
+    "control": true,
+    "file_transfer": true,
+    "clipboard": true,
+    "audio": true
+   },
+   "apps": [
+    { "appId": "com.apple.Safari", "allowed": true },
+    { "appId": "com.autodesk.AutoCAD", "allowed": true }
+   ]
+  },
+  {
+   "name": "background input mode permits control when allowControl is true",
+   "permissions": {
+    "allowView": true,
+    "allowLaunch": false,
+    "allowControl": true,
+    "allowFileTransfer": false,
+    "allowClipboard": true,
+    "allowAudio": false,
+    "inputMode": "background",
+    "allowedAppIds": ["com.apple.Safari", "com.microsoft.Excel"]
+   },
+   "actions": {
+    "view": true,
+    "launch": false,
+    "control": true,
+    "file_transfer": false,
+    "clipboard": true,
+    "audio": false
+   },
+   "apps": [
+    { "appId": "com.apple.Safari", "allowed": true },
+    { "appId": "com.microsoft.Excel", "allowed": true },
+    { "appId": "com.apple.Terminal", "allowed": false }
+   ]
+  },
+  {
+   "name": "read_only input mode blocks control even when allowControl is true",
+   "permissions": {
+    "allowView": true,
+    "allowLaunch": true,
+    "allowControl": true,
+    "allowFileTransfer": true,
+    "allowClipboard": false,
+    "allowAudio": true,
+    "inputMode": "read_only",
+    "allowedAppIds": null
+   },
+   "actions": {
+    "view": true,
+    "launch": true,
+    "control": false,
+    "file_transfer": true,
+    "clipboard": false,
+    "audio": true
+   },
+   "apps": [
+    { "appId": "any.app", "allowed": true }
+   ]
+  },
+  {
+   "name": "allowControl false blocks control even in compatible mode",
+   "permissions": {
+    "allowView": true,
+    "allowLaunch": false,
+    "allowControl": false,
+    "allowFileTransfer": false,
+    "allowClipboard": false,
+    "allowAudio": true,
+    "inputMode": "compatible",
+    "allowedAppIds": []
+   },
+   "actions": {
+    "view": true,
+    "launch": false,
+    "control": false,
+    "file_transfer": false,
+    "clipboard": false,
+    "audio": true
+   },
+   "apps": [
+    { "appId": "com.apple.Finder", "allowed": false }
+   ]
+  },
+  {
+   "name": "all false blocks every action",
+   "permissions": {
+    "allowView": false,
+    "allowLaunch": false,
+    "allowControl": false,
+    "allowFileTransfer": false,
+    "allowClipboard": false,
+    "allowAudio": false,
+    "inputMode": "read_only",
+    "allowedAppIds": null
+   },
+   "actions": {
+    "view": false,
+    "launch": false,
+    "control": false,
+    "file_transfer": false,
+    "clipboard": false,
+    "audio": false
+   },
+   "apps": []
+  }
+ ]
+}

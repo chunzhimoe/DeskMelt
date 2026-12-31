@@ -15,7 +15,7 @@ use std::time::Instant;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use dm_client_core::connection::{ClientIdentity, HostConnection, Output, State, WindowEvent};
-use dm_client_core::driver::{Driver, DriverConfig, DriverEvent, Handle};
+use dm_client_core::driver::{Driver, DriverConfig, DriverEvent, Handle, SecureClientConfig};
 use dm_client_core::main_view::LockKind;
 use dm_client_core::overlay::Language;
 use dm_client_core::refresh_throttle::{Refresh, RefreshThrottle};
@@ -176,6 +176,7 @@ struct App {
     supports_hevc: bool,
     settings: ClientSettings,
     saved: SavedServerStore,
+    device_identity: dm_core::device_identity::DeviceIdentity,
     language: Language,
     keyboard_is_japanese: bool,
     servers: Vec<Server>,
@@ -258,6 +259,10 @@ pub fn run() -> i32 {
 
     let settings = ClientSettings::load(&store::settings_path());
     let saved = SavedServerStore::load(&store::servers_path());
+    let device_identity = dm_win::credential::load_or_create_device_identity(
+        dm_win::credential::client_device_identity_target(),
+        "DeskMelt",
+    );
     let has_command_line_server = arguments.host.is_some();
     let exit_after = arguments.exit_after;
     let language = store::language();
@@ -269,6 +274,7 @@ pub fn run() -> i32 {
         supports_hevc,
         settings,
         saved,
+        device_identity,
         language,
         keyboard_is_japanese: store::keyboard_is_japanese(),
         servers: Vec::new(),
@@ -1234,6 +1240,17 @@ fn handle_event(connection: u32, event: DriverEvent) {
                 dm_win::log!("{line}");
                 false
             }
+            DriverEvent::PeerVerified { server_device_id, server_public_key_hex, server_fingerprint } => {
+                if let Some(server) = app.servers.iter().find(|server| server.id == connection) {
+                    let (host, port) = (server.view.host.clone(), server.view.port);
+                    dm_win::log!("verified server identity for {host}:{port} (fingerprint {server_fingerprint})");
+                    app.saved.pin_server_identity(&host, port, &server_device_id, &server_public_key_hex);
+                    if let Err(error) = app.saved.save(&store::servers_path()) {
+                        dm_win::log!("cannot save pinned server identity: {error}");
+                    }
+                }
+                false
+            }
             DriverEvent::Video(_) | DriverEvent::Audio(_) => false,
         }
     });
@@ -1377,7 +1394,18 @@ impl App {
         connection.set_window_history(history().window_history());
         // The desktop widgets chosen for this server (G-102 / W-127).
         connection.set_widget_keys(store::widget_keys(&connection.host_key()));
-        match Driver::start(connection, DriverConfig::default(), move |event| on_driver_event(id, event)) {
+        let pinned_server_public_key = self
+            .saved
+            .pinned_server_public_key_hex(&host, port)
+            .and_then(|hex| dm_core::device_identity::decode_hex_array::<32>(&hex));
+        let driver_config = DriverConfig {
+            secure: Some(SecureClientConfig {
+                identity: self.device_identity.clone(),
+                pinned_server_public_key,
+            }),
+            ..Default::default()
+        };
+        match Driver::start(connection, driver_config, move |event| on_driver_event(id, event)) {
             Ok(driver) => {
                 let handle = driver.handle();
                 handles().lock().expect("handles").insert(id, handle.clone());

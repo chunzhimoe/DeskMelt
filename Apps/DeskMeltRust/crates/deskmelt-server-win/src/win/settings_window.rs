@@ -10,6 +10,7 @@
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
+use dm_core::device_permissions::{DeviceInputMode, DevicePermissions};
 use dm_core::network_policy::NetworkAccessMode;
 use dm_protocol::VideoCodec;
 use dm_win::updater;
@@ -121,6 +122,11 @@ enum Action {
     ShowQr,
     PairWithCode,
     NewCode,
+    ToggleRequireEncryption,
+    ToggleAllowLegacyPlaintext,
+    ToggleDeviceControl(String),
+    RevokeDevice(String),
+    DeleteDevice(String),
     ToggleAllowUsers,
     ToggleAllowFiles,
     ChooseFolder,
@@ -182,6 +188,9 @@ struct State {
     keeps_screen_unlocked: bool,
     command_key: CommandKey,
     pairing_code: String,
+    device_fingerprint: String,
+    require_encryption: bool,
+    allow_legacy_plaintext_on_tailscale: bool,
     copied_recently: bool,
     allows_other_users: bool,
     allows_file_transfer: bool,
@@ -613,6 +622,7 @@ fn create(server: Arc<Server>) -> Result<()> {
         }
     };
     let pairing_code = server.pairing_code.read().unwrap().clone();
+    let device_fingerprint = server.device_identity.fingerprint();
     let (status_text, network_note_text) = compute_network_texts(&server);
     let capture_supported = GraphicsCaptureSession::IsSupported().unwrap_or(false);
     let notification_access = notifications::access_status().ok();
@@ -653,6 +663,9 @@ fn create(server: Arc<Server>) -> Result<()> {
         keeps_screen_unlocked: settings.keeps_screen_unlocked,
         command_key: settings.command_key,
         pairing_code,
+        device_fingerprint,
+        require_encryption: settings.require_encryption,
+        allow_legacy_plaintext_on_tailscale: settings.allow_legacy_plaintext_on_tailscale,
         copied_recently: false,
         allows_other_users: settings.allows_other_tailscale_users,
         allows_file_transfer: settings.allows_file_transfer,
@@ -882,10 +895,15 @@ fn measure_page_height(state: &State, page: usize) -> f32 {
         1 => {
             // Security
             let n1 = measure_wrapped_height(w, &f.note, &text("settings.pairing_note", &[]), CONTENT_WIDTH - 8.0);
+            let n_enc = measure_wrapped_height(w, &f.note, &text("settings.encryption_note", &[]), CONTENT_WIDTH - 8.0);
             let n2 = measure_wrapped_height(w, &f.note, &text("settings.users_note", &[]), CONTENT_WIDTH - 8.0);
             let n3 = measure_wrapped_height(w, &f.note, &text("settings.files_note", &[]), CONTENT_WIDTH - 8.0);
             let n4 = measure_wrapped_height(w, &f.note, &text("settings.notifications_note", &[]), CONTENT_WIDTH - 8.0);
-            y += 96.0 + 6.0 + n1 + SECTION_GAP
+            let device_count = state.server.trusted_device_list().len();
+            let trusted_h = 30.0 + if device_count == 0 { 48.0 } else { device_count as f32 * 64.0 };
+            y += 144.0 + 6.0 + n1 + SECTION_GAP
+                + 144.0 + 6.0 + n_enc + SECTION_GAP
+                + trusted_h + SECTION_GAP
                 + (48.0 + TAILSCALE_HEIGHT + 12.0) + 6.0 + n2 + SECTION_GAP
                 + (48.0 + 76.0) + 6.0 + n3 + SECTION_GAP
                 + 48.0 + 6.0 + n4 + SECTION_GAP;
@@ -1225,6 +1243,10 @@ fn paint(state: &mut State) -> EditRects {
     let keeps_unlocked = state.keeps_screen_unlocked;
     let command_key = state.command_key;
     let pairing_code = state.pairing_code.clone();
+    let device_fingerprint = state.device_fingerprint.clone();
+    let require_encryption = state.require_encryption;
+    let allow_legacy_plaintext = state.allow_legacy_plaintext_on_tailscale;
+    let trusted_devices = if active_page == 1 { state.server.trusted_device_list() } else { Vec::new() };
     let copied_recently = state.copied_recently;
     let allows_other_users = state.allows_other_users;
     let allows_file_transfer = state.allows_file_transfer;
@@ -1375,6 +1397,84 @@ fn paint(state: &mut State) -> EditRects {
                 let ph = measure_wrapped_height(ctx.c.write, &ctx.c.formats.note, &p_note, CONTENT_WIDTH - 8.0);
                 ctx.c.text(&p_note, Rect::new(left + 4.0, y, CONTENT_WIDTH - 8.0, ph), &ctx.c.formats.note, ctx.c.palette.secondary);
                 y += ph + SECTION_GAP;
+
+                // Security: Encryption & Device Fingerprint card
+                let enc_card_h = row_h * 3.0;
+                ctx.section_card(Rect::new(left, y, CONTENT_WIDTH, enc_card_h));
+                ctx.c.text(&text("settings.device_fingerprint", &[]), Rect::new(inner_x, y, 170.0, row_h), &ctx.c.formats.body_vcenter, ctx.c.palette.text);
+                ctx.c.text(&device_fingerprint, Rect::new(inner_x + 170.0, y, inner_w - 170.0, row_h), &ctx.c.formats.mono_right, ctx.c.palette.secondary);
+                ctx.c.line((inner_x, y + row_h), (inner_x + inner_w, y + row_h), ctx.c.palette.divider, 1.0);
+                ctx.draw_checkbox(
+                    Rect::new(inner_x, y + row_h + SECTION_ROW_PAD_Y, inner_w, CONTROL_HEIGHT),
+                    &text("settings.require_encryption", &[]),
+                    require_encryption,
+                    true,
+                    Action::ToggleRequireEncryption,
+                );
+                ctx.c.line((inner_x, y + 2.0 * row_h), (inner_x + inner_w, y + 2.0 * row_h), ctx.c.palette.divider, 1.0);
+                ctx.draw_checkbox(
+                    Rect::new(inner_x, y + 2.0 * row_h + SECTION_ROW_PAD_Y, inner_w, CONTROL_HEIGHT),
+                    &text("settings.allow_legacy_plaintext", &[]),
+                    allow_legacy_plaintext,
+                    require_encryption,
+                    Action::ToggleAllowLegacyPlaintext,
+                );
+                y += enc_card_h + 6.0;
+
+                let enc_note = text("settings.encryption_note", &[]);
+                let eh = measure_wrapped_height(ctx.c.write, &ctx.c.formats.note, &enc_note, CONTENT_WIDTH - 8.0);
+                ctx.c.text(&enc_note, Rect::new(left + 4.0, y, CONTENT_WIDTH - 8.0, eh), &ctx.c.formats.note, ctx.c.palette.secondary);
+                y += eh + SECTION_GAP;
+
+                // Security: Trusted Devices card
+                ctx.c.text(&text("settings.trusted_devices", &[]), Rect::new(left + 4.0, y, CONTENT_WIDTH - 8.0, 22.0), &ctx.c.formats.heading, ctx.c.palette.secondary);
+                y += 26.0;
+                if trusted_devices.is_empty() {
+                    ctx.section_card(Rect::new(left, y, CONTENT_WIDTH, row_h));
+                    ctx.c.text(&text("settings.no_trusted_devices", &[]), Rect::new(inner_x, y, inner_w, row_h), &ctx.c.formats.body_vcenter, ctx.c.palette.secondary);
+                    y += row_h + SECTION_GAP;
+                } else {
+                    let dev_row_h = 64.0;
+                    let card_h = trusted_devices.len() as f32 * dev_row_h;
+                    ctx.section_card(Rect::new(left, y, CONTENT_WIDTH, card_h));
+                    for (idx, device) in trusted_devices.iter().enumerate() {
+                        let dy = y + idx as f32 * dev_row_h;
+                        if idx > 0 {
+                            ctx.c.line((inner_x, dy), (inner_x + inner_w, dy), ctx.c.palette.divider, 1.0);
+                        }
+                        let name_color = if device.revoked { ctx.c.palette.disabled } else { ctx.c.palette.text };
+                        let title = if device.revoked {
+                            format!("{} ({})", device.device_name, text("settings.device_revoked", &[]))
+                        } else {
+                            device.device_name.clone()
+                        };
+                        ctx.c.text(&title, Rect::new(inner_x, dy + 8.0, 200.0, 22.0), &ctx.c.formats.body_vcenter, name_color);
+                        ctx.c.text(&device.fingerprint, Rect::new(inner_x, dy + 32.0, 200.0, 20.0), &ctx.c.formats.note, ctx.c.palette.secondary);
+
+                        let del_label = text("settings.delete", &[]);
+                        let del_w = ctx.fit_button_width(&del_label);
+                        let btn_y = dy + (dev_row_h - CONTROL_HEIGHT) / 2.0;
+                        let mut rx = inner_x + inner_w - del_w;
+                        ctx.draw_button(Rect::new(rx, btn_y, del_w, CONTROL_HEIGHT), &del_label, Action::DeleteDevice(device.device_id.clone()), true, true);
+                        if !device.revoked {
+                            let rev_label = text("settings.revoke", &[]);
+                            let rev_w = ctx.fit_button_width(&rev_label);
+                            rx -= rev_w + 6.0;
+                            ctx.draw_button(Rect::new(rx, btn_y, rev_w, CONTROL_HEIGHT), &rev_label, Action::RevokeDevice(device.device_id.clone()), true, true);
+
+                            let mode_key = if device.permissions.permits_action(dm_core::device_permissions::DeviceAction::Control) {
+                                "settings.device_full_access"
+                            } else {
+                                "settings.device_read_only"
+                            };
+                            let mode_label = text(mode_key, &[]);
+                            let mode_w = ctx.fit_button_width(&mode_label);
+                            rx -= mode_w + 6.0;
+                            ctx.draw_button(Rect::new(rx, btn_y, mode_w, CONTROL_HEIGHT), &mode_label, Action::ToggleDeviceControl(device.device_id.clone()), true, false);
+                        }
+                    }
+                    y += card_h + SECTION_GAP;
+                }
 
                 // Security: Card 2 (Allow Other Tailscale Users + diagram)
                 let card2_h = row_h + TAILSCALE_HEIGHT + 12.0;
@@ -1905,6 +2005,8 @@ fn save_current() -> bool {
             state.allow_tailscale_alongside,
             state.easytier_rpc_portal.clone(),
             state.easytier_cli_path.clone(),
+            state.require_encryption,
+            state.allow_legacy_plaintext_on_tailscale,
         ))
     });
     let Some((
@@ -1926,6 +2028,8 @@ fn save_current() -> bool {
         allow_tailscale_alongside,
         easytier_rpc_portal,
         easytier_cli_path,
+        require_encryption,
+        allow_legacy_plaintext_on_tailscale,
     )) = snapshot
     else {
         return true;
@@ -1956,6 +2060,8 @@ fn save_current() -> bool {
         },
         easytier_rpc_portal,
         easytier_cli_path,
+        require_encryption,
+        allow_legacy_plaintext_on_tailscale,
     };
 
     let result = {
@@ -2297,6 +2403,80 @@ fn act(action: Action, anchor: Option<Rect>) {
                         s.pairing_code = code;
                     }
                 });
+                invalidate(hwnd);
+            }
+        }
+        Action::ToggleRequireEncryption => {
+            let prev = WINDOW.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                let s = slot.as_mut()?;
+                let prev = s.require_encryption;
+                s.require_encryption = !prev;
+                Some((s.hwnd, prev))
+            });
+            if let Some((hwnd, prev)) = prev {
+                if !save_current() {
+                    WINDOW.with(|slot| {
+                        if let Some(s) = slot.borrow_mut().as_mut() {
+                            s.require_encryption = prev;
+                        }
+                    });
+                }
+                invalidate(hwnd);
+            }
+        }
+        Action::ToggleAllowLegacyPlaintext => {
+            let prev = WINDOW.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                let s = slot.as_mut()?;
+                let prev = s.allow_legacy_plaintext_on_tailscale;
+                s.allow_legacy_plaintext_on_tailscale = !prev;
+                Some((s.hwnd, prev))
+            });
+            if let Some((hwnd, prev)) = prev {
+                if !save_current() {
+                    WINDOW.with(|slot| {
+                        if let Some(s) = slot.borrow_mut().as_mut() {
+                            s.allow_legacy_plaintext_on_tailscale = prev;
+                        }
+                    });
+                }
+                invalidate(hwnd);
+            }
+        }
+        Action::ToggleDeviceControl(device_id) => {
+            let snap = WINDOW.with(|slot| slot.borrow().as_ref().map(|s| (s.hwnd, s.server.clone())));
+            if let Some((hwnd, server)) = snap {
+                if let Some(current) = server.permissions_for(Some(&device_id)) {
+                    let next = if current.permits_action(dm_core::device_permissions::DeviceAction::Control) {
+                        DevicePermissions {
+                            allow_control: false,
+                            input_mode: DeviceInputMode::ReadOnly,
+                            ..current
+                        }
+                    } else {
+                        DevicePermissions {
+                            allow_control: true,
+                            input_mode: DeviceInputMode::Compatible,
+                            ..current
+                        }
+                    };
+                    server.update_device_permissions(&device_id, next);
+                }
+                invalidate(hwnd);
+            }
+        }
+        Action::RevokeDevice(device_id) => {
+            let snap = WINDOW.with(|slot| slot.borrow().as_ref().map(|s| (s.hwnd, s.server.clone())));
+            if let Some((hwnd, server)) = snap {
+                server.revoke_device(&device_id);
+                invalidate(hwnd);
+            }
+        }
+        Action::DeleteDevice(device_id) => {
+            let snap = WINDOW.with(|slot| slot.borrow().as_ref().map(|s| (s.hwnd, s.server.clone())));
+            if let Some((hwnd, server)) = snap {
+                server.remove_device(&device_id);
                 invalidate(hwnd);
             }
         }

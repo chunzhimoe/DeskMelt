@@ -1,0 +1,62 @@
+{
+  "about" : "Deterministic golden vectors for P-device-identity and P-secure-channel: Ed25519 device IDs & fingerprints, X25519 ECDH + Ed25519 mutual handshake transcripts, HKDF-SHA256 c2s\/s2c keys, and ChaCha20-Poly1305 length-prefixed encrypted records. Verified identically by Swift CryptoKit and Rust dm-core.",
+  "handshake" : {
+    "c2sKeyHex" : "6a7f739965d4841d8441c8a5856daae6369811d94fecd216a10759f3f80fb6a2",
+    "clientDeviceId" : "bee3182ee66289991883376d19fb0893",
+    "clientEphemeralPublicHex" : "883186b800b41d5cf0429695da9b3cc4f328ebcd184a6e482fa578c103f06c77",
+    "clientEphemeralSeedHex" : "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0",
+    "clientFinishHex" : "1c0cd6d4284cc38d400dbf5bc5f1adc879d25636929b665bceb00f57f1fe0f024da203fffb300568f595cd52ff162192e37ebba864329128deb60f9422cba80c",
+    "clientHelloHex" : "4541505001883186b800b41d5cf0429695da9b3cc4f328ebcd184a6e482fa578c103f06c7779b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664101112131415161718191a1b1c1d1e1f",
+    "clientIdentitySeedHex" : "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+    "clientNonceHex" : "101112131415161718191a1b1c1d1e1f",
+    "s2cKeyHex" : "826a7515e384b0fe56e748bb0d41adba6683337a6ae140b7529ddafd43d26631",
+    "serverDeviceId" : "f39105bc13cc4115bfafc52b72777d20",
+    "serverEphemeralPublicHex" : "3a553d74792d727efa9b9a4cde3da1ad93f1a2d0c09cb639b1a3c0fda14cbe24",
+    "serverEphemeralSeedHex" : "c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0",
+    "serverHelloHex" : "45415050013a553d74792d727efa9b9a4cde3da1ad93f1a2d0c09cb639b1a3c0fda14cbe24adc14011f82d1c56d956aa4f9d73d8858361a606048525e0d08c638dc75dd8c7202122232425262728292a2b2c2d2e2fb0cb3cfae04459fe5a6e36d39000876882cdaf6cc956748b726abb4774a0ff3c7bf93219f5bb911dd184242baf124aa3a185acaa028bab9f5496a8abd0560905",
+    "serverIdentitySeedHex" : "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60",
+    "serverNonceHex" : "202122232425262728292a2b2c2d2e2f",
+    "sharedSecretHex" : "17b901c0640a45b7ac13a3171f76237d2093f6f39290dc72045c1792e01fa945",
+    "transcript1Hex" : "0e6d2bbaec5c8e8717a8e4aae826d8055d52494527cdec9b33bc5dd27d4b5dec",
+    "transcript2Hex" : "57de7e2cbdb494f1471c12d703fabc70b363574a1f7f39ec12395a5b80bac7c6"
+  },
+  "identities" : [
+    {
+      "deviceId" : "bee3182ee66289991883376d19fb0893",
+      "fingerprint" : "BEE3-182E-E662-8999",
+      "name" : "client",
+      "publicKeyHex" : "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664",
+      "seedHex" : "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+    },
+    {
+      "deviceId" : "f39105bc13cc4115bfafc52b72777d20",
+      "fingerprint" : "F391-05BC-13CC-4115",
+      "name" : "server",
+      "publicKeyHex" : "adc14011f82d1c56d956aa4f9d73d8858361a606048525e0d08c638dc75dd8c7",
+      "seedHex" : "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60"
+    }
+  ],
+  "records" : [
+    {
+      "counter" : 0,
+      "direction" : "c2s",
+      "name" : "c2s counter 0 text",
+      "plaintextHex" : "48656c6c6f2045617379417070205365637572654368616e6e656c21",
+      "recordHex" : "0000002cced12a23e821298e6473a64e77025dcfaab73e611e1cbdd1d71cddf05a66ab832a8c28e471205cbe6f3ef6bc"
+    },
+    {
+      "counter" : 1,
+      "direction" : "c2s",
+      "name" : "c2s counter 1 binary",
+      "plaintextHex" : "000102feff",
+      "recordHex" : "00000015c2a32b868405a14ea5ea6159e2ae83df5bf61c9482"
+    },
+    {
+      "counter" : 0,
+      "direction" : "s2c",
+      "name" : "s2c counter 0 ack",
+      "plaintextHex" : "53657276657241636b",
+      "recordHex" : "00000019cc14a9f5b80d6edf83d3bed10d4d4af6237992a7e27e88da6d"
+    }
+  ]
+}

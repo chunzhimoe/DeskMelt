@@ -1,5 +1,6 @@
 import DMLocalization
 import DMProtocol
+import DMTransport
 import Foundation
 import Observation
 
@@ -18,10 +19,15 @@ public final class ConnectionManager {
     public private(set) var launchRequestID: UUID?
     public private(set) var launchServerID: String?
     public var launchError: String?
+    /// Whether outgoing connections require EasyApp `SecureChannel` encryption (default `true` for production stores).
+    public let requireEncryption: Bool
+    /// Persistent cryptographic identity presented during `SecureChannel` mutual authentication.
+    public let deviceIdentity: DeviceIdentity?
     @ObservationIgnored private let platform: any ClientPlatform
 
     public init(platform: any ClientPlatform, settings: ClientSettings = .shared, servers: SavedServerStore = .shared,
-                launchers: AppLaunchStore? = nil, iconCache: AppIconCache? = nil) {
+                launchers: AppLaunchStore? = nil, iconCache: AppIconCache? = nil,
+                deviceIdentity: DeviceIdentity? = nil, requireEncryption: Bool? = nil) {
         self.platform = platform
         self.iconCache = iconCache
         self.settings = settings
@@ -29,6 +35,9 @@ public final class ConnectionManager {
         appListHistory = settings.appListHistory
         self.servers = servers
         self.launchers = launchers ?? servers.makeLaunchStore()
+        let usesEncryption = requireEncryption ?? (deviceIdentity != nil || servers === SavedServerStore.shared)
+        self.requireEncryption = usesEncryption
+        self.deviceIdentity = deviceIdentity ?? (usesEncryption ? DeviceIdentity.loadOrCreate(account: "client") : nil)
     }
 
     /// Connects, or returns the existing connection to the same host and port.
@@ -47,7 +56,8 @@ public final class ConnectionManager {
         }
         let connection = HostConnection(host: host, port: port, pairingCode: pairingCode, platform: platform,
                                         settings: settings, servers: servers, iconCache: iconCache,
-                                        displayName: displayName, notes: notes, networkMode: networkMode)
+                                        displayName: displayName, notes: notes, networkMode: networkMode,
+                                        deviceIdentity: deviceIdentity, requireEncryption: requireEncryption)
         connections.append(connection)
         connection.connect()
         return connection

@@ -522,3 +522,117 @@ fn disconnecting_while_it_waits_to_reconnect_stops_there() {
     assert_eq!(run.state(), State::Closed);
     run.driver.stop();
 }
+
+#[test]
+fn encrypted_driver_completes_mutual_handshake_and_rejects_mitm_key_mismatch() {
+    use dm_client_core::driver::SecureClientConfig;
+    use dm_core::device_identity::DeviceIdentity;
+    use dm_core::secure_channel::{EncryptedReader, EncryptedWriter, MAGIC, server_handshake};
+
+    let server_identity = DeviceIdentity::generate().unwrap();
+    let client_identity = DeviceIdentity::generate().unwrap();
+    let expected_server_id = server_identity.device_id();
+    let expected_server_pub_hex = server_identity.public_key_hex();
+    let expected_client_id = client_identity.device_id();
+
+    // 1. Successful mutually authenticated encrypted session (first trust -> PeerVerified + encrypted Hello/HelloAck).
+    let (listener, port) = server();
+    let connection = HostConnection::new("127.0.0.1", port, "X", identity(), ClientSettings::default());
+    let (tx, events) = mpsc::channel();
+    let config = DriverConfig {
+        secure: Some(SecureClientConfig {
+            identity: client_identity.clone(),
+            pinned_server_public_key: None,
+        }),
+        ..Default::default()
+    };
+    let driver = Driver::start(connection, config, move |event| {
+        let _ = tx.send(event);
+    })
+    .unwrap();
+
+    let (mut stream, _) = listener.accept().unwrap();
+    let mut prefix = [0u8; 5];
+    stream.read_exact(&mut prefix).unwrap();
+    assert_eq!(prefix, MAGIC);
+    let outcome = server_handshake(&mut stream, &server_identity, Some(prefix)).unwrap();
+    assert_eq!(outcome.peer_device_id, expected_client_id);
+
+    let mut enc_reader = EncryptedReader::new(stream.try_clone().unwrap(), outcome.recv_key);
+    let mut enc_writer = EncryptedWriter::new(stream, outcome.send_key);
+
+    let hello_frame = enc_reader.read_record().unwrap();
+    let (kind, len) = parse_header(&hello_frame[..HEADER_SIZE]).unwrap();
+    assert_eq!(hello_frame.len(), HEADER_SIZE + len);
+    assert!(matches!(decode(kind, &hello_frame[HEADER_SIZE..]).unwrap(), WireMessage::Control(ControlMessage::Hello { .. })));
+
+    let ack = WireMessage::Control(ControlMessage::HelloAck {
+        value: HelloAck {
+            protocol_version: PROTOCOL_VERSION,
+            server_id: Uuid::from_u128(42),
+            server_name: "EncryptedBox".into(),
+            default_encoding: EncodingProfile { codec: VideoCodec::H264, low_latency: true, scale: Scale::Native, max_frame_rate: 60 },
+            supported_codecs: vec![VideoCodec::H264],
+            server_platform: Some(dm_protocol::ServerPlatform::Windows),
+            capabilities: None,
+            server_instance_id: None,
+            server_build: None,
+            pairing_code: None,
+            supports_controls_only: None,
+        },
+    });
+    enc_writer.write_record(&encode(&ack).unwrap()).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut verified = false;
+    let mut connected = false;
+    while Instant::now() < deadline && !(verified && connected) {
+        if let Ok(event) = events.recv_timeout(Duration::from_millis(200)) {
+            match event {
+                DriverEvent::PeerVerified { server_device_id, server_public_key_hex, .. } => {
+                    assert_eq!(server_device_id, expected_server_id);
+                    assert_eq!(server_public_key_hex, expected_server_pub_hex);
+                    verified = true;
+                }
+                DriverEvent::State(State::Connected) => connected = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(verified, "client must emit PeerVerified with server identity");
+    assert!(connected, "encrypted client must reach Connected state");
+    driver.stop();
+
+    // 2. MITM / pinned key mismatch is rejected BEFORE sending Hello.
+    let (listener, port) = server();
+    let wrong_pinned = DeviceIdentity::generate().unwrap().public_key_bytes();
+    let connection = HostConnection::new("127.0.0.1", port, "X", identity(), ClientSettings::default());
+    let (tx, events) = mpsc::channel();
+    let config = DriverConfig {
+        secure: Some(SecureClientConfig {
+            identity: client_identity,
+            pinned_server_public_key: Some(wrong_pinned),
+        }),
+        ..Default::default()
+    };
+    let driver = Driver::start(connection, config, move |event| {
+        let _ = tx.send(event);
+    })
+    .unwrap();
+    let server_thread = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = server_handshake(&mut stream, &server_identity, None);
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut failed_with_mismatch = false;
+    while Instant::now() < deadline {
+        if let Ok(DriverEvent::State(State::Failed(reason))) = events.recv_timeout(Duration::from_millis(200)) {
+            assert!(reason.contains("mismatch"), "expected key mismatch error, got: {reason}");
+            failed_with_mismatch = true;
+            break;
+        }
+    }
+    assert!(failed_with_mismatch, "client must fail with key mismatch on MITM");
+    driver.stop();
+    server_thread.join().unwrap();
+}

@@ -1182,6 +1182,9 @@ impl Session {
                 }
                 DriverEvent::Changed => listener.changed(),
                 DriverEvent::Log(line) => log::info!("{line}"),
+                DriverEvent::PeerVerified { server_fingerprint, .. } => {
+                    log::info!("verified server identity {server_fingerprint}");
+                }
                 _ => {}
             }
         })

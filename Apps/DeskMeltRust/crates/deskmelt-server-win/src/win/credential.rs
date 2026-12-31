@@ -24,3 +24,9 @@ pub fn pairing_code(instance: &str) -> String {
     }
     code
 }
+
+/// The server instance's persistent Ed25519 identity stored in Windows Credential Manager.
+pub fn device_identity(instance: &str) -> dm_core::device_identity::DeviceIdentity {
+    let target = dm_win::credential::server_device_identity_target(instance);
+    dm_win::credential::load_or_create_device_identity(&target, "DeskMelt Server")
+}

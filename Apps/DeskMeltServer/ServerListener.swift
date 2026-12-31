@@ -15,6 +15,8 @@ final class ServerListener: @unchecked Sendable {
     private static let logger = Logger(subsystem: "com.dmng.deskmelt.DeskMeltServer", category: "listener")
 
     private let config: ServerInstanceConfig
+    private let identity: DeviceIdentity
+    private let trustedDevices: TrustedDeviceStore
     private let queue = DispatchQueue(label: "DeskMelt.listener")
     private let onStateChange: @Sendable (State) -> Void
     private let onClientCountChange: @Sendable (Int) -> Void
@@ -24,11 +26,29 @@ final class ServerListener: @unchecked Sendable {
     /// must not keep the Mac awake or show up in the panel (the Windows server counts the same way).
     private var authenticatedSessions: Set<UUID> = []
 
-    init(config: ServerInstanceConfig, onStateChange: @escaping @Sendable (State) -> Void,
+    init(config: ServerInstanceConfig,
+         identity: DeviceIdentity = DeviceIdentity.loadOrCreate(account: "server-default"),
+         trustedDevices: TrustedDeviceStore = TrustedDeviceStore(fileURL: TrustedDeviceStore.defaultURL()),
+         onStateChange: @escaping @Sendable (State) -> Void,
          onClientCountChange: @escaping @Sendable (Int) -> Void) {
         self.config = config
+        self.identity = identity
+        self.trustedDevices = trustedDevices
         self.onStateChange = onStateChange
         self.onClientCountChange = onClientCountChange
+        trustedDevices.setOnRevoke { [weak self] deviceID in
+            self?.disconnectSessions(forDeviceID: deviceID)
+        }
+    }
+
+    /// Immediately disconnects all active sessions belonging to a revoked or deleted device ID.
+    func disconnectSessions(forDeviceID deviceID: String) {
+        queue.async { [self] in
+            for session in sessions.values where session.peerDeviceID == deviceID {
+                Self.logger.notice("disconnecting revoked device \(deviceID, privacy: .public)")
+                session.revokeAndDisconnect()
+            }
+        }
     }
 
     func start() {
@@ -91,7 +111,12 @@ final class ServerListener: @unchecked Sendable {
             connection.cancel()
             return
         }
-        let session = ClientSession(connection: connection, config: config,
+        let settings = ServerSettings.current.withLock { $0 }
+        let allowPlaintextFallback = !settings.requireEncryption
+            || (settings.allowLegacyPlaintextOnTailscale && RemoteAddressPolicy.isAllowed(connection.endpoint))
+        let security = TransportSecurity.serverAutoDetect(identity: identity, allowPlaintextFallback: allowPlaintextFallback)
+        let session = ClientSession(connection: connection, config: config, security: security,
+                                    trustedDevices: trustedDevices,
                                     onAuthenticated: { [weak self] id in self?.markAuthenticated(id) },
                                     onClose: { [weak self] id in self?.remove(id) })
         sessions[session.id] = session

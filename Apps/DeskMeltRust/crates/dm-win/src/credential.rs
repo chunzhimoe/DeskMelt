@@ -12,6 +12,32 @@ pub fn pairing_code_target(account: &str) -> String {
     format!("DeskMeltClient/{account}")
 }
 
+/// The credential target of a server instance's persistent Ed25519 identity seed.
+pub fn server_device_identity_target(instance: &str) -> String {
+    format!("EasyApp/{instance}/deviceIdentity")
+}
+
+/// The credential target of the Windows client's persistent Ed25519 identity seed.
+pub fn client_device_identity_target() -> &'static str {
+    "EasyAppClient/deviceIdentity"
+}
+
+/// Loads the persistent Ed25519 `DeviceIdentity` from Windows Credential Manager, or generates and saves a new one.
+pub fn load_or_create_device_identity(target: &str, user: &str) -> dm_core::device_identity::DeviceIdentity {
+    if let Some(seed_hex) = read(target)
+        && let Ok(identity) = dm_core::device_identity::DeviceIdentity::from_seed_hex(&seed_hex)
+    {
+        return identity;
+    }
+    let identity = dm_core::device_identity::DeviceIdentity::generate()
+        .expect("OS cryptographic randomness available for Ed25519 identity");
+    let seed_hex = identity.seed_hex();
+    if let Err(error) = write(target, user, &seed_hex) {
+        crate::log!("cannot persist device identity at {target}: {error}");
+    }
+    identity
+}
+
 pub fn read(target: &str) -> Option<String> {
     let target = HSTRING::from(target);
     let mut credential: *mut CREDENTIALW = std::ptr::null_mut();

@@ -27,6 +27,9 @@ final class ServerSettings {
         var easyTierRpcPortal: String? = nil
         var easyTierCliPath: String? = nil
         var allowTailscaleAlongside: Bool = true
+        /// Phase 2 transport security settings.
+        var requireEncryption: Bool = true
+        var allowLegacyPlaintextOnTailscale: Bool = false
 
         func networkPolicy(dynamicEasyTierCidrs: [CIDRPrefix] = []) -> NetworkPolicy {
             NetworkPolicy(
@@ -64,6 +67,8 @@ final class ServerSettings {
         static let easyTierRpcPortal = "easyTierRpcPortal"
         static let easyTierCliPath = "easyTierCliPath"
         static let allowTailscaleAlongside = "allowTailscaleAlongside"
+        static let requireEncryption = "requireEncryption"
+        static let allowLegacyPlaintextOnTailscale = "allowLegacyPlaintextOnTailscale"
     }
 
     nonisolated static let current = Mutex(Snapshot(serverName: "", pairingCode: "", allowsOtherTailscaleUsers: false,
@@ -106,6 +111,8 @@ final class ServerSettings {
     var easyTierRpcPortal: String? { didSet { saveOptional(easyTierRpcPortal, Key.easyTierRpcPortal) } }
     var easyTierCliPath: String? { didSet { saveOptional(easyTierCliPath, Key.easyTierCliPath) } }
     var allowTailscaleAlongside: Bool { didSet { save(allowTailscaleAlongside, Key.allowTailscaleAlongside) } }
+    var requireEncryption: Bool { didSet { save(requireEncryption, Key.requireEncryption) } }
+    var allowLegacyPlaintextOnTailscale: Bool { didSet { save(allowLegacyPlaintextOnTailscale, Key.allowLegacyPlaintextOnTailscale) } }
     private(set) var pairingCode: String
 
     init(config: ServerInstanceConfig) {
@@ -129,6 +136,8 @@ final class ServerSettings {
         easyTierRpcPortal = Self.normalizedOptional(defaults.string(forKey: Key.easyTierRpcPortal))
         easyTierCliPath = Self.normalizedOptional(defaults.string(forKey: Key.easyTierCliPath))
         allowTailscaleAlongside = defaults.object(forKey: Key.allowTailscaleAlongside) as? Bool ?? true
+        requireEncryption = defaults.object(forKey: Key.requireEncryption) as? Bool ?? true
+        allowLegacyPlaintextOnTailscale = defaults.object(forKey: Key.allowLegacyPlaintextOnTailscale) as? Bool ?? false
         pairingCode = KeychainStore.read(service: config.pairingCodeService, account: config.pairingCodeAccount) ?? ""
         if pairingCode.isEmpty { regeneratePairingCode() }
         publish()
@@ -199,7 +208,9 @@ final class ServerSettings {
                                 bindAddress: Self.normalizedOptional(bindAddress), listenPort: listenPort,
                                 easyTierRpcPortal: Self.normalizedOptional(easyTierRpcPortal),
                                 easyTierCliPath: Self.normalizedOptional(easyTierCliPath),
-                                allowTailscaleAlongside: allowTailscaleAlongside)
+                                allowTailscaleAlongside: allowTailscaleAlongside,
+                                requireEncryption: requireEncryption,
+                                allowLegacyPlaintextOnTailscale: allowLegacyPlaintextOnTailscale)
         Self.current.withLock { $0 = snapshot }
     }
 }

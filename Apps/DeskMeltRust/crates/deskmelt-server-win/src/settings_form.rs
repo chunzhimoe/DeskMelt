@@ -29,6 +29,8 @@ pub struct SettingsForm {
     pub bind_address: String,
     pub easytier_rpc_portal: String,
     pub easytier_cli_path: String,
+    pub require_encryption: bool,
+    pub allow_legacy_plaintext_on_tailscale: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +61,8 @@ impl From<&Settings> for SettingsForm {
             bind_address: settings.bind_address.clone().unwrap_or_default(),
             easytier_rpc_portal: settings.easytier_rpc_portal.clone().unwrap_or_default(),
             easytier_cli_path: settings.easytier_cli_path.clone().unwrap_or_default(),
+            require_encryption: settings.require_encryption,
+            allow_legacy_plaintext_on_tailscale: settings.allow_legacy_plaintext_on_tailscale,
         }
     }
 }
@@ -117,6 +121,8 @@ impl SettingsForm {
         result.bind_address = bind_address;
         result.easytier_rpc_portal = opt_trimmed(&self.easytier_rpc_portal);
         result.easytier_cli_path = opt_trimmed(&self.easytier_cli_path);
+        result.require_encryption = self.require_encryption;
+        result.allow_legacy_plaintext_on_tailscale = self.allow_legacy_plaintext_on_tailscale;
         Ok(result)
     }
 }

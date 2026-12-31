@@ -143,7 +143,10 @@ Client TCP Connect
 
 ### 4.2 Phase 3：应用目录、白名单与 App Center
 - **macOS 挂接点**：复用并升级 `Apps/DeskMeltServer/InstalledAppIndex.swift`（已实现扫描 `/System/Applications`、`/Applications`、`~/Applications`），替换仅读 Dock 的 `DockApps.swift` 单一来源；在 `ServerSettings.swift` 增加 `appPublishMode` + `allowedAppBundleIDs`，在 `DockApps.list()`、`AppLauncher.launch()`、`WindowCatalog.isShareable()` 三处强制执行。
-- **Windows 挂接点**：扩展 `deskmelt-server-win/src/win/apps.rs`（增加开始菜单 `.lnk` 与 `shell:AppsFolder` 枚举）；在 `config.rs` 增加白名单字段，在 `win/catalog.rs:is_offered`、`win/apps.rs:list`、`session.rs:LaunchApp` 三处强制执行。
+- **Windows 挂接点（Windows 10 Enterprise LTSC 2021 优先策略）**：
+  - LTSC 2021 默认不含 Microsoft Store，实际目标多为 Win32 专业软件（AutoCAD、SolidWorks、Photoshop、Office 等）。
+  - 扩展 `deskmelt-server-win/src/win/apps.rs` 的多来源发现优先级：**(1)** Start Menu `.lnk` 递归扫描（`%ProgramData%\Microsoft\Windows\Start Menu\Programs` + `%APPDATA%\Microsoft\Windows\Start Menu\Programs`）→ **(2)** 桌面 `.lnk`（`%PUBLIC%\Desktop` + `%USERPROFILE%\Desktop`）→ **(3)** `Uninstall` / `App Paths` 注册表（含 `WOW6432Node`）→ **(4)** 用户手动注册的自定义 `.exe` 路径 → **(5)** 可选、非阻塞的 `shell:AppsFolder` / MSIX 枚举（失败静默跳过）。
+  - 在 `config.rs` 增加白名单与自定义应用条目，在 `win/catalog.rs:is_offered`、`win/apps.rs:list`、`session.rs:LaunchApp` 三处强制执行。
 - **客户端 App Center**：基于现有 `LaunchableApp` + `requestAppIcon`/`appIcon` + `AppIconCache`，扩展 `DMClientUI/MainView.swift` 与 `deskmelt-client-win/src/main_window.rs`。
 
 ### 4.3 Phase 4：无缝本地启动与代理应用
@@ -163,7 +166,22 @@ Client TCP Connect
 ### 4.5 Phase 6：诚实三模式输入隔离
 - 详见 [`docs/INPUT_ISOLATION_FEASIBILITY.md`](docs/INPUT_ISOLATION_FEASIBILITY.md)。核心架构是在 `InputInjector.swift`（macOS）与 `deskmelt-server-win/src/server/input.rs`（Windows）前置策略路由器 `InputMode`（`readOnly` / `backgroundBestEffort` / `compatibleGlobal`），并将 Mode 2 的本机用户活动探测（`CGEventSource.secondsSinceLastEventType` / `GetLastInputInfo` + `dwExtraInfo`）作为冲突保护层。
 
-### 4.6 Phase 7 & Phase 8：性能调优与 CI/打包
+### 4.6 Phase 7 & Phase 8：性能调优、Win10 LTSC 2021 兼容基线与 CI/打包
+
+#### Windows 10 Enterprise LTSC 2021（21H2, Build 19044）API 兼容性审计结论
+经逐文件核查 `Apps/DeskMeltRust/crates/{dm-win,deskmelt-server-win,deskmelt-client-win,deskmelt-input-service}`：
+
+| 子系统 / API | 源码位置 | Build 19044 兼容性 | 当前行为与所需保护 |
+|---|---|---|---|
+| **WGC 核心采集** (`CreateFreeThreaded`, `SetIsCursorCaptureEnabled`) | `server/stream.rs:628-630`, `win/thumbnail.rs:58-65` | **原生支持**（18362+ / 19041+） | 直接可用；未调用 Win11 `SetIsBorderRequired`（不报错，19044 将显示系统默认黄色采集框） |
+| **WGC Win11 扩展** (`SetIncludeSecondaryWindows`, `SetDirtyRegionMode`, `SetMinUpdateInterval`, `DirtyRegions`) | `server/stream.rs:633-636,1046,1900`, `win/thumbnail.rs:66` | **Win11 专属，已安全降级** | 全部使用 `let _ = ...` 或 `Err` 日志忽略；`DirtyRegions()` 失败回退 `1.0`；弹出菜单由子窗口流跟踪兜底 |
+| **DWM 属性** (`DWMWA_USE_IMMERSIVE_DARK_MODE`, `DWMWA_CLOAKED`, `DWMWA_EXTENDED_FRAME_BOUNDS`) | `dm-win/src/theme.rs:47`, `win/window.rs:88,188` | **原生支持**（19041+ / Win8+） | 暗色标题栏（值 20）与可见边框在 19044 正常工作 |
+| **DWM Win11 视觉** (`DWMWA_SYSTEMBACKDROP_TYPE` Mica, `DWMWA_WINDOW_CORNER_PREFERENCE`, `DWMWA_USE_HOSTBACKDROPBRUSH`) | `main_window.rs:738`, `tray_panel.rs:293`, `onboarding.rs:538`, `viewer/mod.rs:2449-2514` | **Win11 专属，已安全降级** | 失败时自动回退为不透明纯色背景、圆角半径 `0.0`、实体遮挡判定 |
+| **WASAPI 进程回环** (`VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`, `AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`) | `deskmelt-server-win/src/win/loopback.rs:106,133` | **⚠️ 高风险边界（官方最低 Build 20348）** | 当前无兜底：若 19044 激活失败直接发 `AudioEnded` 导致静音。**需在 Phase 7 增加经典 WASAPI 设备回环**（`GetDefaultAudioEndpoint` + `AUDCLNT_STREAMFLAGS_LOOPBACK`）作为 `EntireMac` 与不支持进程回环时的自动降级 |
+| **Media Foundation 编解码** (H.264 / HEVC MFT) | `win/encoder.rs`, `viewer/decoder.rs` | **安全降级至 H.264** | LTSC 无 Store 版 HEVC 扩展时，`probe_capabilities` 自动标记 HEVC 不可用并协商 H.264 |
+| **Credential Manager / DPI / Shell / Taskbar** (`CredReadW/WriteW`, `GetDpiForWindow`, `IsWow64Process2`, `SHGetPropertyStoreForWindow`) | `dm-win/src/{credential,system_info}.rs`, `viewer/taskbar.rs` | **100% 兼容** | 全部属于 Vista / Win7 / Win10 1607–1709 基础 API |
+| **Toast 通知转发** (`UserNotificationListener`, `NormalToastView`) | `win/notifications.rs` | **兼容（带回退）** | `UserNotificationListener` 支持 1607+；Win11 `NormalToastView` 点击匹配失败时自动回退为唤起目标应用窗口 |
+
 - **性能**：复用 `P-bitrate`、`P-capture-scale`、`P-audio-jitter`、`P-stream-activity` 一致性模块，针对 EasyTier Relay 延迟特征微调参数并保留夹具验证。
 - **CI/打包**：
   - 本地 Apple Silicon（仅 CommandLineTools）可验证：`cargo test --locked`、`cargo check --workspace --target x86_64-pc-windows-msvc --locked --offline`、`swift build --package-path Packages/DeskMeltKit --target DMClient`、`check-logic-parity.py`、`check-android-strings.py`。

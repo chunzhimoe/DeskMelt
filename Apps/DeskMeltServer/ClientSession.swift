@@ -37,6 +37,9 @@ final class ClientSession: @unchecked Sendable {
     let id = UUID()
     private let connection: MessageConnection
     private let config: ServerInstanceConfig
+    private let trustedDevices: TrustedDeviceStore
+    private let peerDeviceIDLock = Mutex<String?>(nil)
+    var peerDeviceID: String? { peerDeviceIDLock.withLock { $0 } }
     private let onClose: @Sendable (UUID) -> Void
     /// Called once the hello has passed: only authenticated clients count as connected (sleep prevention, the panel),
     /// as on the Windows server (`has_authenticated_clients`).
@@ -109,11 +112,15 @@ final class ClientSession: @unchecked Sendable {
     private var isPointerOnItsWay = false
     private var lastOwnPointerInput: TimeInterval?
 
-    init(connection: NWConnection, config: ServerInstanceConfig, controls: ControlTargetBook = .shared,
+    init(connection: NWConnection, config: ServerInstanceConfig,
+         security: TransportSecurity = .plaintext,
+         trustedDevices: TrustedDeviceStore = TrustedDeviceStore(fileURL: nil),
+         controls: ControlTargetBook = .shared,
          onAuthenticated: @escaping @Sendable (UUID) -> Void = { _ in },
          onClose: @escaping @Sendable (UUID) -> Void) {
-        self.connection = MessageConnection(connection: connection, label: "DeskMelt.session")
+        self.connection = MessageConnection(connection: connection, label: "DeskMelt.session", security: security)
         self.config = config
+        self.trustedDevices = trustedDevices
         self.controls = controls
         self.onAuthenticated = onAuthenticated
         self.onClose = onClose
@@ -147,10 +154,35 @@ final class ClientSession: @unchecked Sendable {
         connection.cancel()
     }
 
+    /// Immediately notifies and terminates this session when its trusted device is revoked.
+    func revokeAndDisconnect() {
+        connection.queue.async { [self] in
+            guard !isFinished else { return }
+            reject(L10n.text("This device has been revoked on this server."))
+        }
+    }
+
+    /// Current effective permissions for this session's authenticated device.
+    /// Revoking a device mid-session immediately denies all actions and terminates the connection.
+    private func currentPermissions() -> DevicePermissions? {
+        guard let deviceID = peerDeviceID else {
+            return .fullAccess
+        }
+        guard let permissions = trustedDevices.permissions(for: deviceID) else {
+            reject(L10n.text("This device has been revoked on this server."))
+            return nil
+        }
+        return permissions
+    }
+
     /// Sends a message if the client has completed the hello.
     func sendIfAuthenticated(_ message: ControlMessage) {
         connection.queue.async { [self] in
-            if isAuthenticated { send(message) }
+            guard isAuthenticated else { return }
+            if case .clipboard = message {
+                guard let perms = currentPermissions(), perms.permitsAction(.clipboard) else { return }
+            }
+            send(message)
         }
     }
 
@@ -173,6 +205,7 @@ final class ClientSession: @unchecked Sendable {
             // client should send these; one that does, even before its hello, is ignored rather than disconnected.
             break
         case .message(.file(let packet)):
+            guard isAuthenticated, let perms = currentPermissions(), perms.permitsAction(.fileTransfer) else { return }
             fileEndpointBox.value?.receive(packet)
         case .message(.control(let message)):
             handle(message)
@@ -233,32 +266,62 @@ final class ClientSession: @unchecked Sendable {
             }
             return
         }
+        guard let permissions = currentPermissions() else { return }
         switch message {
         case .listWindows:
+            guard permissions.permitsAction(.view) else {
+                send(.windowList([]))
+                return
+            }
             perform { .windowList(try await WindowCatalog.list()) }
         case .setNotificationForwarding(let isEnabled):
-            forwardsNotifications.withLock { $0 = isEnabled }
+            forwardsNotifications.withLock { $0 = isEnabled && permissions.permitsAction(.view) }
         case .openNotification(let id, let appID):
+            guard permissions.permitsAction(.view) else { return }
             perform {
                 let isAllowed = ServerSettings.current.withLock { $0.forwardsNotifications }
                 return .notificationOpened(id: id, windowID: isAllowed ? await NotificationWatcher.shared.open(id: id, appID: appID) : nil)
             }
         case .listApps:
-            perform { .appList(await DockApps.list()) }
+            guard permissions.permitsAction(.view) else {
+                send(.appList([]))
+                return
+            }
+            let allowedApps = permissions.allowedAppIds
+            perform {
+                let all = await DockApps.list()
+                if let allowedApps {
+                    return .appList(all.filter { allowedApps.contains($0.bundleID) })
+                }
+                return .appList(all)
+            }
         case .launchApp(let bundleID):
+            guard permissions.permitsAction(.launch), permissions.permitsApp(bundleID) else {
+                send(.error(L10n.text("This device does not have permission to launch this app.")))
+                return
+            }
             perform { .appLaunched(bundleID: bundleID, windowID: try await AppLauncher.launch(bundleID: bundleID)) }
         case .closeRemoteWindow(let windowID):
+            guard permissions.permitsAction(.control) else {
+                send(.error(L10n.text("This device does not have control permission.")))
+                return
+            }
             perform {
                 try await RemoteWindowActions.close(windowID: windowID)
                 return .windowList(try await WindowCatalog.list())
             }
         case .quitApp(let bundleID):
+            guard permissions.permitsAction(.control) else {
+                send(.error(L10n.text("This device does not have control permission.")))
+                return
+            }
             perform { [connection] in
                 try await RemoteWindowActions.quit(bundleID: bundleID)
                 connection.send(.control(.windowList(try await WindowCatalog.list())))
                 return .appList(await DockApps.list())
             }
         case .listWidgets:
+            guard permissions.permitsAction(.view) else { return }
             // One listing after another: each is numbered and sent in the order it was asked for, so that a slow one
             // never answers after a newer one with a list the client would take as the latest (agy R7).
             let book = widgetBook, connection = connection, previous = widgetListing
@@ -282,12 +345,18 @@ final class ClientSession: @unchecked Sendable {
                 }
             }
         case .requestWidgetPictures(let request):
+            guard permissions.permitsAction(.view) else { return }
             let (generation, entries) = widgetBook.entries(for: request)
             perform { .widgetPictures(WidgetPictures(generation: generation, pictures: await WidgetCatalog.pictures(of: entries, scale: request.scale))) }
         case .requestThumbnail(let windowID, let maxPixelSize):
+            guard permissions.permitsAction(.view) else { return }
             let size = EncodingPolicy.thumbnailPixelSize(maxPixelSize)
             perform { .thumbnail(windowID: windowID, jpeg: try await WindowCatalog.thumbnail(of: windowID, maxPixelSize: size)) }
         case .openStream(let request):
+            guard permissions.permitsAction(.view) else {
+                send(.error(L10n.text("This device does not have view permission.")))
+                return
+            }
             openStream(request)
         case .closeStream(let streamID):
             caretTrackedStreams.remove(streamID)
@@ -302,18 +371,29 @@ final class ClientSession: @unchecked Sendable {
             }
             updateAudioTarget()
         case .setAudio(let mode):
+            if mode != .off, !permissions.permitsAction(.audio) {
+                send(.audioEnded(reason: L10n.text("Audio is not permitted for this device.")))
+                return
+            }
             setAudioMode(mode)
         case .unlockScreen(let password):
+            guard permissions.permitsAction(.control) else {
+                send(.error(L10n.text("This device does not have control permission.")))
+                return
+            }
             unlockScreen(password: password)
         case .resizeWindow(let streamID, let size):
+            guard permissions.permitsAction(.control) else { return }
             pipelines[streamID]?.resize(to: size)
         case .setWindowMinimized(let streamID, let isMinimized):
+            guard permissions.permitsAction(.control) else { return }
             guard isMinimized || SessionMonitor.current(includesSystemDialog: false).acceptsInput else { break }
             pipelines[streamID]?.setMinimized(isMinimized)
         case .closeWindow(let streamID):
+            guard permissions.permitsAction(.control) else { return }
             pipelines[streamID]?.closeWindow()
         case .setCaretTracking(let streamID, let isEnabled):
-            if isEnabled, let target = inputTarget(streamID), target.displayFrame == nil {
+            if isEnabled, permissions.permitsAction(.control), let target = inputTarget(streamID), target.displayFrame == nil {
                 caretTrackedStreams.insert(streamID)
                 checkCaret(streamID, after: 0)
             } else {
@@ -321,6 +401,7 @@ final class ClientSession: @unchecked Sendable {
                 sentCarets[streamID] = nil
             }
         case .clipboard(let content):
+            guard permissions.permitsAction(.clipboard) else { return }
             Task { @MainActor in ServerClipboard.shared.apply(content) }
         case .setStreamPreferences(let streamID, let clientScale, let priority):
             pipelines[streamID]?.setPreferences(clientScale: clientScale, priority: priority)
@@ -334,8 +415,10 @@ final class ClientSession: @unchecked Sendable {
         case .frameAck(let streamID, let frameSequence):
             pipelines[streamID]?.acknowledge(frameSequence)
         case .setControlsOnly(let isEnabled):
+            guard !isEnabled || permissions.permitsAction(.control) else { return }
             setControlsOnly(isEnabled)
         case .focusWindow(let streamID):
+            guard permissions.permitsAction(.control) else { return }
             noteChosen(streamID)
             // A display has no window to bring to the front and no menus of its own.
             guard let target = inputTarget(streamID), target.displayFrame == nil, let injector else { return }
@@ -346,18 +429,19 @@ final class ClientSession: @unchecked Sendable {
                 connection.send(.control(.menuBar(streamID: streamID, menus: menus)))
             }
         case .requestMenuBar(let streamID):
-            guard let target = inputTarget(streamID), target.displayFrame == nil else { return }
+            guard permissions.permitsAction(.view), let target = inputTarget(streamID), target.displayFrame == nil else { return }
             injector?.run { [connection] in
                 let menus = MenuBarExtractor.menuBar(processID: target.processID)
                 connection.send(.control(.menuBar(streamID: streamID, menus: menus)))
             }
         case .refreshMenu(let streamID, let path):
-            guard !path.isEmpty, let target = inputTarget(streamID), target.displayFrame == nil else { return }
+            guard permissions.permitsAction(.view), !path.isEmpty, let target = inputTarget(streamID), target.displayFrame == nil else { return }
             injector?.run { [connection] in
                 let items = MenuBarExtractor.items(processID: target.processID, path: path) ?? []
                 connection.send(.control(.menuUpdated(streamID: streamID, path: path, items: items)))
             }
         case .pressMenuItem(let streamID, let path):
+            guard permissions.permitsAction(.control) else { return }
             guard let target = inputTarget(streamID), target.displayFrame == nil, let injector else { return }
             injector.focus(target)
             let recorder = operationRecorder(.key, streamID: streamID, target: target, isUnsettled: true)
@@ -368,11 +452,13 @@ final class ClientSession: @unchecked Sendable {
                 if let generation { OperationLedger.shared.settle(processID: target.processID, generation: generation, didWork: didWork) }
             }
         case .requestAppIcon(let bundleID):
+            guard permissions.permitsAction(.view) else { return }
             perform { .appIcon(bundleID: bundleID, png: await AppIconProvider.png(bundleID: bundleID)) }
         case .setKeyboardType(let keyboardType):
             // Queued behind the input already sent, so the keys that follow are typed with the new layout (protocol 26).
             injector?.setKeyboardType(keyboardType)
         case .input(let streamID, let event):
+            guard permissions.permitsAction(.control) else { return }
             if let position = event.pointerPosition { notePointerInput(streamID, position: position) }
             if let target = inputTarget(streamID) {
                 var beforePosting: (@Sendable () -> Void)?
@@ -391,12 +477,22 @@ final class ClientSession: @unchecked Sendable {
             // Recover a missed lock transition even if the main-run-loop monitor is delayed.
             send(.sessionState(SessionMonitor.current()))
         case .offerFiles, .fileOfferAnswer, .fileAck, .fileTransferEnded, .cancelFileTransfer:
+            guard permissions.permitsAction(.fileTransfer) else { return }
             fileEndpointBox.value?.handle(message)
         case .probeDragOut(let streamID, let dragID, let position):
+            guard permissions.permitsAction(.fileTransfer) else {
+                send(.dragOutOffer(dragID: dragID, items: nil))
+                return
+            }
             probeDragOut(streamID: streamID, dragID: dragID, position: position)
         case .requestDragOut(let dragID):
+            guard permissions.permitsAction(.fileTransfer) else { return }
             requestDragOut(dragID)
         case .requestScreenshot(let streamID, let requestID):
+            guard permissions.permitsAction(.view) else {
+                send(.screenshotFailed(requestID: requestID, reason: L10n.text("This device does not have view permission.")))
+                return
+            }
             takeScreenshot(streamID: streamID, requestID: requestID)
         case .endDragOut(let dragID):
             if activeDragOut == dragID {
@@ -404,10 +500,22 @@ final class ClientSession: @unchecked Sendable {
                 Task { @MainActor in DragCatcher.shared.cancel() }
             }
         case .requestElements(let streamID, let requestID, let query):
+            guard permissions.permitsAction(.view) else {
+                send(.elementsFailed(requestID: requestID, reason: L10n.text("This device does not have view permission.")))
+                return
+            }
             requestElements(streamID: streamID, requestID: requestID, query: query)
         case .performElementAction(let streamID, let requestID, let generation, let elementID, let action):
+            guard permissions.permitsAction(.control) else {
+                send(.elementActionResult(requestID: requestID, succeeded: false, reason: L10n.text("This device does not have control permission.")))
+                return
+            }
             performElementAction(streamID: streamID, requestID: requestID, generation: generation, elementID: elementID, action: action)
         case .requestLogs(let requestID, let query):
+            guard permissions.permitsAction(.view) else {
+                send(.logsFailed(requestID: requestID, reason: L10n.text("This device does not have view permission.")))
+                return
+            }
             requestLogs(requestID: requestID, query: query)
         case .hello, .helloAck, .error, .windowList, .thumbnail, .streamStarted, .streamEnded, .pong, .windowChanged, .beginWindowDrag, .serverStats, .cursor, .menuBar, .menuUpdated,
              .audioStarted, .audioEnded, .sessionState, .appIcon, .textCaret, .appList, .appLaunched, .dragOutOffer, .screenshotFailed,
@@ -433,8 +541,29 @@ final class ClientSession: @unchecked Sendable {
             return
         }
         let settings = ServerSettings.current.withLock { $0 }
+        let endpoint = connection.remoteEndpoint
+        let peerIdentity = connection.peerIdentity
+        if let peerIdentity {
+            peerDeviceIDLock.withLock { $0 = peerIdentity.deviceID }
+            if trustedDevices.isRevoked(deviceID: peerIdentity.deviceID) {
+                Self.logger.notice("rejected revoked device \(peerIdentity.deviceID, privacy: .public)")
+                reject(L10n.text("This device has been revoked on this server."))
+                return
+            }
+            if let existing = trustedDevices.device(id: peerIdentity.deviceID),
+               existing.publicKeyHex.lowercased() != peerIdentity.publicKeyHex.lowercased() {
+                Self.logger.notice("rejected device \(peerIdentity.deviceID, privacy: .public): public key mismatch")
+                reject(L10n.text("Device identity verification failed."))
+                return
+            }
+        } else if settings.requireEncryption && !(settings.allowLegacyPlaintextOnTailscale && RemoteAddressPolicy.isAllowed(endpoint)) {
+            Self.logger.notice("rejected plaintext hello from \(hello.deviceName, privacy: .public): encryption required")
+            reject(SecureChannelError.encryptionRequired.localizedDescription)
+            return
+        }
+
         // Six digits are the code shown by "Pair with Code" (G-94); the pairing code has sixteen characters. Never log either.
-        // The six digits are checked only after Tailscale's check (below): a peer it refuses must not use up the shown
+        // The six digits are checked only after peer authorization (below): a peer it refuses must not use up the shown
         // code or count towards its lock. The check itself takes the code at once, so two clients cannot both pass.
         let isShortCode = OneTimePairingCode.isShortCode(hello.pairingCode)
         if !isShortCode {
@@ -444,7 +573,6 @@ final class ClientSession: @unchecked Sendable {
                 return
             }
         }
-        let endpoint = connection.remoteEndpoint
         isAuthenticating = true
         Task { [self] in
             let decision = await PeerAuthorizer.shared.check(endpoint)
@@ -460,8 +588,14 @@ final class ClientSession: @unchecked Sendable {
                     }
                     return
                 }
-                // The settings may have changed while Tailscale was asked (up to 5 s): the reply and the code check use
-                // the ones of now, as the Windows server does (review 88e8c73..c31532d, agy R18).
+                // The settings may have changed while authorization ran (up to 5 s): re-check revocation & pairing code now.
+                if let peerIdentity {
+                    if trustedDevices.isRevoked(deviceID: peerIdentity.deviceID) {
+                        queuedBeforeAuthentication.removeAll()
+                        reject(L10n.text("This device has been revoked on this server."))
+                        return
+                    }
+                }
                 let settings = ServerSettings.current.withLock { $0 }
                 if !isShortCode, !PairingCode.matches(hello.pairingCode, settings.pairingCode) {
                     Self.logger.notice("pairing code of \(hello.deviceName, privacy: .public) changed while it was checked")
@@ -476,6 +610,15 @@ final class ClientSession: @unchecked Sendable {
                         queuedBeforeAuthentication.removeAll()
                         reject(OneTimePairing.refusal(for: outcome))
                         return
+                    }
+                }
+                if let peerIdentity {
+                    if trustedDevices.isTrusted(deviceID: peerIdentity.deviceID, publicKeyHex: peerIdentity.publicKeyHex) {
+                        trustedDevices.touchLastSeen(deviceID: peerIdentity.deviceID, name: hello.deviceName)
+                    } else {
+                        trustedDevices.trust(deviceID: peerIdentity.deviceID,
+                                             publicKeyHex: peerIdentity.publicKeyHex,
+                                             name: hello.deviceName)
                     }
                 }
                 Self.logger.info("hello from \(hello.deviceName, privacy: .public) \(hello.appVersion, privacy: .public)")
@@ -694,9 +837,15 @@ final class ClientSession: @unchecked Sendable {
         let connection = connection
         let endpoint = fileEndpointBox
         let made = FileTransferEndpoint(
-            configuration: .init(ids: FileOffer.serverIDs, stagingRoot: root, quarantinesReceivedFiles: true, refusal: { offer in
-                ServerSettings.current.withLock { $0.allowsFileTransfer }
-                    ? nil : L10n.text("File transfer is turned off on this Mac.")
+            configuration: .init(ids: FileOffer.serverIDs, stagingRoot: root, quarantinesReceivedFiles: true, refusal: { [weak self] offer in
+                guard ServerSettings.current.withLock({ $0.allowsFileTransfer }) else {
+                    return L10n.text("File transfer is turned off on this Mac.")
+                }
+                if let deviceID = self?.peerDeviceID,
+                   self?.trustedDevices.permissions(for: deviceID)?.permitsAction(.fileTransfer) != true {
+                    return L10n.text("File transfer is not permitted for this device.")
+                }
+                return nil
             }, maxOutgoingTransfers: .max), // the client cannot show a transfer queued here (and times out waiting for it)
             send: { connection.send(.control($0)) },
             sendPacket: { connection.send(.file($0)) },
