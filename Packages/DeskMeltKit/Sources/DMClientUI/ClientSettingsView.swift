@@ -17,18 +17,21 @@ public struct ClientSettingsView<Permissions: View>: View {
     private let permissions: Permissions
     private let mcpActions: MCPSettingsActions?
     private let tailscaleStatus: (@Sendable () async -> TailscaleProbeStatus)?
+    private let easyTierStatus: (@Sendable () async -> EasyTierProbeStatus)?
     private let updates: AnyView?
 
     /// `mcp` is given by the Mac app, which embeds the MCP server; the page appears only then.
-    /// `tailscaleStatus` is given by the Mac app, which queries the Tailscale CLI for peer discovery.
+    /// `tailscaleStatus` / `easyTierStatus` are given by the Mac app for network status diagnostics.
     /// `updates` is the Mac app's page about its own updates; the App Store updates the iPad's.
     public init(manager: ConnectionManager, mcp: MCPSettingsActions? = nil,
                 tailscaleStatus: (@Sendable () async -> TailscaleProbeStatus)? = nil,
+                easyTierStatus: (@Sendable () async -> EasyTierProbeStatus)? = nil,
                 updates: AnyView? = nil,
                 @ViewBuilder permissions: () -> Permissions) {
         self.manager = manager
         self.mcpActions = mcp
         self.tailscaleStatus = tailscaleStatus
+        self.easyTierStatus = easyTierStatus
         self.updates = updates
         self.permissions = permissions()
     }
@@ -113,7 +116,7 @@ public struct ClientSettingsView<Permissions: View>: View {
                         Label(L10n.text("Permissions"), systemImage: "hand.raised")
                     }
                 }
-                NavigationLink { AboutSettings(tailscaleStatus: tailscaleStatus).navigationTitle(L10n.text("About")) } label: {
+                NavigationLink { AboutSettings(tailscaleStatus: tailscaleStatus, easyTierStatus: easyTierStatus).navigationTitle(L10n.text("About")) } label: {
                     Label(L10n.text("About"), systemImage: "info.circle")
                 }
             }
@@ -132,7 +135,7 @@ public struct ClientSettingsView<Permissions: View>: View {
                 if let helper = mcpHelper, let mcpActions { MCPSettingsView(helper: helper, actions: mcpActions) }
             case .permissions: Form { permissions }.formStyle(.grouped)
             case .updates: updates
-            case .about: AboutSettings(tailscaleStatus: tailscaleStatus)
+            case .about: AboutSettings(tailscaleStatus: tailscaleStatus, easyTierStatus: easyTierStatus)
             }
         }
         #endif
@@ -141,8 +144,9 @@ public struct ClientSettingsView<Permissions: View>: View {
 
 extension ClientSettingsView where Permissions == EmptyView {
     public init(manager: ConnectionManager, mcp: MCPSettingsActions? = nil,
-                tailscaleStatus: (@Sendable () async -> TailscaleProbeStatus)? = nil) {
-        self.init(manager: manager, mcp: mcp, tailscaleStatus: tailscaleStatus) { EmptyView() }
+                tailscaleStatus: (@Sendable () async -> TailscaleProbeStatus)? = nil,
+                easyTierStatus: (@Sendable () async -> EasyTierProbeStatus)? = nil) {
+        self.init(manager: manager, mcp: mcp, tailscaleStatus: tailscaleStatus, easyTierStatus: easyTierStatus) { EmptyView() }
     }
 }
 
@@ -576,10 +580,23 @@ private struct ServerSettingsList: View {
                     HStack(spacing: 12) {
                         ServerIcon(size: 28, platform: server.serverPlatform)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(server.displayName)
+                            HStack(spacing: 6) {
+                                Text(server.displayName)
+                                if let mode = server.networkMode, !mode.isEmpty {
+                                    Text(verbatim: mode.uppercased())
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
                             Text(verbatim: "\(server.host):\(server.port) · \(server.lastConnected.formatted(date: .abbreviated, time: .shortened))")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                            if let notes = server.notes, !notes.isEmpty {
+                                Text(notes)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
                         }
                         Spacer()
                         Button(L10n.text("Forget"), role: .destructive) { manager.forget(server) }
@@ -595,7 +612,9 @@ private struct ServerSettingsList: View {
 
 private struct AboutSettings: View {
     let tailscaleStatus: (@Sendable () async -> TailscaleProbeStatus)?
+    let easyTierStatus: (@Sendable () async -> EasyTierProbeStatus)?
     @State private var tailscale: TailscaleProbeStatus?
+    @State private var easyTier: EasyTierProbeStatus?
 
     var body: some View {
         let versionLine = L10n.text("Version \(version) · Protocol \(Int(ProtocolVersion.current))")
@@ -613,8 +632,12 @@ private struct AboutSettings: View {
             AppIconView(size: 64)
         }
         .task {
-            guard let tailscaleStatus else { return }
-            tailscale = await tailscaleStatus()
+            if let easyTierStatus {
+                easyTier = await easyTierStatus()
+            }
+            if let tailscaleStatus {
+                tailscale = await tailscaleStatus()
+            }
         }
     }
 
@@ -635,10 +658,28 @@ private struct AboutSettings: View {
             decodeRow(id: "hevc", label: L10n.text("HEVC Decode"), support: VideoHardwareCapabilities.decodeSupport(for: .hevc)),
             decodeRow(id: "h264", label: L10n.text("H.264 Decode"), support: VideoHardwareCapabilities.decodeSupport(for: .h264)),
         ]
+        if easyTierStatus != nil {
+            rows.append(easyTierRow(easyTier))
+        }
         if tailscaleStatus != nil {
             rows.append(tailscaleRow(tailscale))
         }
         return rows
+    }
+
+    private func easyTierRow(_ status: EasyTierProbeStatus?) -> SystemInfoRow {
+        switch status {
+        case nil:
+            SystemInfoRow(id: "easytier", label: L10n.text("EasyTier"), value: L10n.text("Checking…"))
+        case .connected(let address, let peerCount):
+            SystemInfoRow(id: "easytier", label: L10n.text("EasyTier"), value: L10n.text("Connected (\(address), \(peerCount) peers)"), tone: .success)
+        case .noVirtualIP:
+            SystemInfoRow(id: "easytier", label: L10n.text("EasyTier"), value: L10n.text("No Virtual IP"), tone: .warning)
+        case .notRunning:
+            SystemInfoRow(id: "easytier", label: L10n.text("EasyTier"), value: L10n.text("Not Running"), tone: .warning)
+        case .notInstalled:
+            SystemInfoRow(id: "easytier", label: L10n.text("EasyTier"), value: L10n.text("CLI Not Installed"), tone: .neutral)
+        }
     }
 
     private func decodeRow(id: String, label: String, support: VideoDecodeSupport) -> SystemInfoRow {

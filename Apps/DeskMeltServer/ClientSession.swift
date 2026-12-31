@@ -447,7 +447,7 @@ final class ClientSession: @unchecked Sendable {
         let endpoint = connection.remoteEndpoint
         isAuthenticating = true
         Task { [self] in
-            let decision = await TailnetAuthorizer.shared.check(endpoint)
+            let decision = await PeerAuthorizer.shared.check(endpoint)
             connection.queue.async { [self] in
                 // The connection ended or was refused while the check ran (review R5).
                 guard isAuthenticating, !isFinished else { return }

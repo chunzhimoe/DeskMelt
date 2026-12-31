@@ -29,7 +29,6 @@ use crate::localization::text;
 use crate::log;
 use crate::panel_layout::{Area, place_popover};
 use crate::server::Server;
-use crate::win::tailscale;
 
 const WIDTH: i32 = 320;
 const MARGIN: i32 = 20;
@@ -225,17 +224,18 @@ impl State {
         Ok(())
     }
 
-    /// Asks Tailscale for this PC's address on a worker thread (the CLI takes a moment) and shows the code when it is
-    /// back. The link is made there from what is read now, so a late answer never mixes old and new values.
+    /// Resolves this PC's reachable address (EasyTier -> Tailscale -> local private IP -> manual bind) on a worker
+    /// thread and shows the QR code when ready.
     fn load(&self) {
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
         self.show(Phase::Loading);
+        let server = self.server.clone();
         let (port, name) = (self.server.port(), self.server.name());
         let code = self.server.pairing_code.read().unwrap().clone();
         let window = self.window.get().0 as isize;
         std::thread::spawn(move || {
-            let raw = Box::into_raw(Box::new(make_phase(port, name, code)));
+            let raw = Box::into_raw(Box::new(make_phase(&server, port, name, code)));
             let posted = unsafe {
                 PostMessageW(Some(HWND(window as *mut _)), LOADED, WPARAM(generation), LPARAM(raw as isize))
             };
@@ -338,11 +338,11 @@ impl State {
 }
 
 /// Runs on the worker thread.
-fn make_phase(port: u16, name: String, code: String) -> Phase {
-    let host = match tailscale::self_address() {
-        Ok(Some(host)) => host,
-        Ok(None) => return Phase::Failed(text("pairing_qr.no_tailscale", &[])),
-        Err(error) => return Phase::Failed(text("pairing_qr.tailscale_error", &[("error", error)])),
+fn make_phase(server: &Server, port: u16, name: String, code: String) -> Phase {
+    let settings = server.settings.read().unwrap().clone();
+    let host = match server.authorizer.resolve_pairing_host(&settings) {
+        Ok(host) => host,
+        Err(message) => return Phase::Failed(message),
     };
     let url = PairingLink { host, port, code, name: Some(name) }.url();
     match QrModules::encode(&url) {

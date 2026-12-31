@@ -19,6 +19,23 @@ final class ServerSettings {
         /// Where received files are kept when no app takes them; empty: the Downloads folder.
         var fileSaveFolder: String
         var encoding: EncodingProfile
+        /// Mode-aware network access policy settings (Phase 1 EasyTier adaptation).
+        var networkAccessMode: NetworkAccessMode = .easytier
+        var allowedCidrs: [String] = []
+        var bindAddress: String? = nil
+        var listenPort: UInt16 = TransportDefaults.serverPort
+        var easyTierRpcPortal: String? = nil
+        var easyTierCliPath: String? = nil
+        var allowTailscaleAlongside: Bool = true
+
+        func networkPolicy(dynamicEasyTierCidrs: [CIDRPrefix] = []) -> NetworkPolicy {
+            NetworkPolicy(
+                mode: networkAccessMode,
+                allowedCidrStrings: allowedCidrs,
+                dynamicEasyTierCidrs: dynamicEasyTierCidrs,
+                allowTailscaleAlongside: allowTailscaleAlongside
+            )
+        }
     }
 
     enum CodecChoice: String, CaseIterable, Sendable {
@@ -32,6 +49,7 @@ final class ServerSettings {
     private enum Key {
         static let serverName = "serverName"
         static let port = "port"
+        static let listenPort = "listenPort"
         static let keepsScreenUnlocked = "keepScreenUnlocked"
         static let allowsOtherTailscaleUsers = "allowOtherTailscaleUsers"
         static let allowsFileTransfer = "allowFileTransfer"
@@ -40,6 +58,12 @@ final class ServerSettings {
         static let codec = "videoCodec"
         static let resolution = "videoResolution"
         static let frameRate = "videoFrameRate"
+        static let networkAccessMode = "networkAccessMode"
+        static let allowedCidrs = "allowedCidrs"
+        static let bindAddress = "bindAddress"
+        static let easyTierRpcPortal = "easyTierRpcPortal"
+        static let easyTierCliPath = "easyTierCliPath"
+        static let allowTailscaleAlongside = "allowTailscaleAlongside"
     }
 
     nonisolated static let current = Mutex(Snapshot(serverName: "", pairingCode: "", allowsOtherTailscaleUsers: false,
@@ -54,7 +78,17 @@ final class ServerSettings {
     /// Empty uses the Mac's name.
     var serverNameOverride: String { didSet { save(serverNameOverride, Key.serverName) } }
     /// Takes effect when the server starts; `--port` overrides it.
-    var port: Int { didSet { save(port, Key.port) } }
+    var port: Int {
+        didSet {
+            defaults.set(port, forKey: Key.listenPort)
+            save(port, Key.port)
+        }
+    }
+    /// Typed `UInt16` view of `port` (default `47800`).
+    var listenPort: UInt16 {
+        get { UInt16(clamping: port) }
+        set { port = Int(newValue) }
+    }
     var keepsScreenUnlocked: Bool { didSet { save(keepsScreenUnlocked, Key.keepsScreenUnlocked) } }
     var allowsOtherTailscaleUsers: Bool { didSet { save(allowsOtherTailscaleUsers, Key.allowsOtherTailscaleUsers) } }
     /// Files dropped on the server's windows are accepted (protocol 16).
@@ -66,13 +100,21 @@ final class ServerSettings {
     var codec: CodecChoice { didSet { save(codec.rawValue, Key.codec) } }
     var resolution: ResolutionChoice { didSet { save(resolution.rawValue, Key.resolution) } }
     var maxFrameRate: Int { didSet { save(maxFrameRate, Key.frameRate) } }
+    var networkAccessMode: NetworkAccessMode { didSet { save(networkAccessMode.rawValue, Key.networkAccessMode) } }
+    var allowedCidrs: [String] { didSet { save(allowedCidrs, Key.allowedCidrs) } }
+    var bindAddress: String? { didSet { saveOptional(bindAddress, Key.bindAddress) } }
+    var easyTierRpcPortal: String? { didSet { saveOptional(easyTierRpcPortal, Key.easyTierRpcPortal) } }
+    var easyTierCliPath: String? { didSet { saveOptional(easyTierCliPath, Key.easyTierCliPath) } }
+    var allowTailscaleAlongside: Bool { didSet { save(allowTailscaleAlongside, Key.allowTailscaleAlongside) } }
     private(set) var pairingCode: String
 
     init(config: ServerInstanceConfig) {
         self.config = config
         defaults = config.defaults
         serverNameOverride = defaults.string(forKey: Key.serverName) ?? ""
-        port = defaults.object(forKey: Key.port) as? Int ?? Int(TransportDefaults.serverPort)
+        port = defaults.object(forKey: Key.listenPort) as? Int
+            ?? defaults.object(forKey: Key.port) as? Int
+            ?? Int(TransportDefaults.serverPort)
         keepsScreenUnlocked = defaults.bool(forKey: Key.keepsScreenUnlocked)
         allowsOtherTailscaleUsers = defaults.bool(forKey: Key.allowsOtherTailscaleUsers)
         allowsFileTransfer = defaults.object(forKey: Key.allowsFileTransfer) as? Bool ?? true
@@ -81,6 +123,12 @@ final class ServerSettings {
         codec = defaults.string(forKey: Key.codec).flatMap(CodecChoice.init(rawValue:)) ?? .automatic
         resolution = defaults.string(forKey: Key.resolution).flatMap(ResolutionChoice.init(rawValue:)) ?? .automatic
         maxFrameRate = defaults.object(forKey: Key.frameRate) as? Int ?? 60
+        networkAccessMode = defaults.string(forKey: Key.networkAccessMode).flatMap(NetworkAccessMode.init(rawValue:)) ?? .easytier
+        allowedCidrs = defaults.stringArray(forKey: Key.allowedCidrs) ?? []
+        bindAddress = Self.normalizedOptional(defaults.string(forKey: Key.bindAddress))
+        easyTierRpcPortal = Self.normalizedOptional(defaults.string(forKey: Key.easyTierRpcPortal))
+        easyTierCliPath = Self.normalizedOptional(defaults.string(forKey: Key.easyTierCliPath))
+        allowTailscaleAlongside = defaults.object(forKey: Key.allowTailscaleAlongside) as? Bool ?? true
         pairingCode = KeychainStore.read(service: config.pairingCodeService, account: config.pairingCodeAccount) ?? ""
         if pairingCode.isEmpty { regeneratePairingCode() }
         publish()
@@ -127,11 +175,31 @@ final class ServerSettings {
         onChange?()
     }
 
+    private func saveOptional(_ value: String?, _ key: String) {
+        if let normalized = Self.normalizedOptional(value) {
+            defaults.set(normalized, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
+        publish()
+        onChange?()
+    }
+
+    private static func normalizedOptional(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
     private func publish() {
         let snapshot = Snapshot(serverName: serverName, pairingCode: pairingCode,
                                 allowsOtherTailscaleUsers: allowsOtherTailscaleUsers,
                                 allowsFileTransfer: allowsFileTransfer, forwardsNotifications: forwardsNotifications,
-                                fileSaveFolder: fileSaveFolder, encoding: encoding)
+                                fileSaveFolder: fileSaveFolder, encoding: encoding,
+                                networkAccessMode: networkAccessMode, allowedCidrs: allowedCidrs,
+                                bindAddress: Self.normalizedOptional(bindAddress), listenPort: listenPort,
+                                easyTierRpcPortal: Self.normalizedOptional(easyTierRpcPortal),
+                                easyTierCliPath: Self.normalizedOptional(easyTierCliPath),
+                                allowTailscaleAlongside: allowTailscaleAlongside)
         Self.current.withLock { $0 = snapshot }
     }
 }

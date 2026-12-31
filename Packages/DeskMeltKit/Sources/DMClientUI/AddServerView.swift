@@ -29,6 +29,9 @@ struct AddServerView: View {
     @State private var isScanning = false
     @State private var host: String
     @State private var port = Int(TransportDefaults.serverPort)
+    @State private var deviceName = ""
+    @State private var notes = ""
+    @State private var networkMode: NetworkAccessMode = .easytier
     @State private var pairingCode = ""
     @State private var shortCode = ""
     /// The sixteen-character pairing code instead of the six boxes.
@@ -57,9 +60,19 @@ struct AddServerView: View {
                 if qrScanner != nil { scanButton }
             }
             Form {
-                TextField(L10n.text("Host"), text: $host, prompt: Text(L10n.text("Tailscale host name or IP")))
+                TextField(L10n.text("Host"), text: $host, prompt: Text(L10n.text("EasyTier IP, LAN IP, or Tailscale host")))
                     .focused($isFieldFocused)
                 TextField(L10n.text("Port"), value: $port, format: .number.grouping(.never))
+                    .focused($isFieldFocused)
+                Picker(L10n.text("Network Mode"), selection: $networkMode) {
+                    Text(L10n.text("EasyTier")).tag(NetworkAccessMode.easytier)
+                    Text(L10n.text("Tailscale")).tag(NetworkAccessMode.tailscale)
+                    Text(L10n.text("Private LAN")).tag(NetworkAccessMode.lan)
+                    Text(L10n.text("Custom")).tag(NetworkAccessMode.custom)
+                }
+                TextField(L10n.text("Device Name"), text: $deviceName, prompt: Text(L10n.text("Optional")))
+                    .focused($isFieldFocused)
+                TextField(L10n.text("Notes"), text: $notes, prompt: Text(L10n.text("Optional")))
                     .focused($isFieldFocused)
                 if usesPairingCode {
                     TextField(L10n.text("Pairing Code"), text: $pairingCode, prompt: Text(pairingCodePrompt))
@@ -93,6 +106,7 @@ struct AddServerView: View {
                 host = link.host
                 port = Int(link.port)
                 pairingCode = link.code
+                if let name = link.name, !name.isEmpty, deviceName.isEmpty { deviceName = name }
                 usesPairingCode = true
             }
             peers
@@ -153,11 +167,18 @@ struct AddServerView: View {
         let available = availablePeers
         if !available.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                Text(L10n.text("On your tailnet")).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Text(L10n.text("Discovered Devices")).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(available) { peer in
-                            PeerChip(peer: peer, isSelected: host == peer.dnsName) { host = peer.dnsName }
+                            PeerChip(peer: peer, isSelected: host == peer.dnsName) {
+                                host = peer.dnsName
+                                switch peer.networkSource {
+                                case .easytier: networkMode = .easytier
+                                case .tailscale: networkMode = .tailscale
+                                case .lan: networkMode = .lan
+                                }
+                            }
                         }
                     }
                 }
@@ -193,16 +214,20 @@ struct AddServerView: View {
 
     private func connect() {
         guard let port = UInt16(exactly: port), !trimmedHost.isEmpty else { return }
-        connect(host: trimmedHost, port: port, pairingCode: enteredCode)
+        connect(host: trimmedHost, port: port, pairingCode: enteredCode,
+                displayName: deviceName, notes: notes, networkMode: networkMode.rawValue)
     }
 
     /// The QR code of the server's menu has everything: connect at once, as if the fields had been filled in.
     private func connect(to link: PairingLink) {
-        connect(host: link.host, port: link.port, pairingCode: link.code)
+        connect(host: link.host, port: link.port, pairingCode: link.code,
+                displayName: link.name, notes: notes, networkMode: networkMode.rawValue)
     }
 
-    private func connect(host: String, port: UInt16, pairingCode: String) {
-        manager.connect(host: host, port: port, pairingCode: pairingCode)
+    private func connect(host: String, port: UInt16, pairingCode: String,
+                         displayName: String? = nil, notes: String? = nil, networkMode: String? = nil) {
+        manager.connect(host: host, port: port, pairingCode: pairingCode,
+                        displayName: displayName, notes: notes, networkMode: networkMode)
         onConnect(host, port)
         dismiss()
     }
@@ -215,7 +240,14 @@ private struct PeerChip: View {
 
     var body: some View {
         Button(action: select) {
-            Label(peer.name, systemImage: "desktopcomputer")
+            HStack(spacing: 4) {
+                Label(peer.name, systemImage: "desktopcomputer")
+                if let latency = peer.latencyMs {
+                    Text(verbatim: "\(Int(latency.rounded())) ms")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
         .buttonStyle(.bordered)
         .tint(isSelected ? DeskMeltTheme.brand : Color.secondary)

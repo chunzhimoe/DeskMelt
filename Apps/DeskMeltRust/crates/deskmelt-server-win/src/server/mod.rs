@@ -14,6 +14,7 @@ mod transfer;
 mod codec_fixture;
 
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -27,7 +28,7 @@ use outbox::Outbox;
 
 use crate::config::{InstanceArguments, Settings};
 use crate::win::catalog::Registry;
-use crate::win::{credential, tailscale};
+use crate::win::{credential, network_auth};
 
 /// The version, the running executable's size and modification time, and the start time, so that a client can tell
 /// a stale deployment from a current one. Everything but the version is left out when it cannot be read.
@@ -57,7 +58,9 @@ pub struct Server {
     pub computer_name: String,
     /// The bound port remains unchanged when a new port is saved for the next run.
     listening_port: u16,
-    pub authorizer: tailscale::Authorizer,
+    /// Optional explicit IP address the listener bound to (unchanged until restart).
+    listening_bind: Option<IpAddr>,
+    pub authorizer: network_auth::NetworkAuthorizer,
     pub registry: Mutex<Registry>,
     /// The latest operation of any client on each app, for opening the windows an operation brought up (W-126).
     pub operations: Arc<auto_open::OperationLedger>,
@@ -78,7 +81,8 @@ pub struct Server {
 impl Server {
     pub fn new(arguments: InstanceArguments, settings_path: PathBuf, settings: Settings, encoding_capabilities: crate::encoding::Capabilities) -> Self {
         let pairing_code = credential::pairing_code(arguments.folder_name());
-        let listening_port = arguments.port.unwrap_or(settings.port);
+        let listening_port = arguments.port.unwrap_or_else(|| settings.effective_port());
+        let listening_bind = arguments.bind.or_else(|| settings.parsed_bind_address().ok().flatten());
         Self {
             encoding_capabilities,
             arguments,
@@ -90,7 +94,8 @@ impl Server {
             build: running_build(),
             computer_name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into()),
             listening_port,
-            authorizer: tailscale::Authorizer::default(),
+            listening_bind,
+            authorizer: network_auth::NetworkAuthorizer::default(),
             registry: Mutex::new(Registry::default()),
             operations: Arc::default(),
             controls: Default::default(),
@@ -105,6 +110,10 @@ impl Server {
 
     pub fn port(&self) -> u16 {
         self.listening_port
+    }
+
+    pub fn bind_address(&self) -> Option<IpAddr> {
+        self.listening_bind
     }
 
     pub fn set_listen_error(&self, reason: String) {
@@ -233,7 +242,7 @@ pub(crate) mod integration_tests {
                 hevc_unavailable: Some("not probed by this test".into()),
                 needs_size_multiple_of_four: false,
             },
-            arguments: InstanceArguments { instance: Some(name), port: Some(0), suppress_welcome: true },
+            arguments: InstanceArguments { instance: Some(name), port: Some(0), bind: None, suppress_welcome: true },
             settings_path: std::env::temp_dir().join(format!("deskmelt-test-{}", Uuid::new_v4())),
             settings: RwLock::new(Settings::default()),
             pairing_code: RwLock::new("ABCDEFGH".into()),
@@ -242,7 +251,8 @@ pub(crate) mod integration_tests {
             build: running_build(),
             computer_name: "Test".into(),
             listening_port: 0,
-            authorizer: tailscale::Authorizer::default(),
+            listening_bind: None,
+            authorizer: network_auth::NetworkAuthorizer::default(),
             registry: Mutex::new(Registry::default()),
             operations: Arc::default(),
             controls: Default::default(),

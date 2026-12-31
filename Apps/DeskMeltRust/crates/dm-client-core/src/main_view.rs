@@ -85,7 +85,23 @@ pub fn discovery_message(error: crate::peer_discovery::DiscoveryError) -> Text {
     }
 }
 
-/// The sidebar's status tooltip, matching the Mac client's PeerRow.
+/// Concise provider/link/latency summary for a discovered peer (e.g. `"EasyTier · P2P · 12 ms"`).
+pub fn peer_subtitle(peer: &crate::peer_discovery::Peer) -> String {
+    let mut parts = vec![peer.source.label().to_string()];
+    if let Some(kind) = peer.connection_kind.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(kind.to_string());
+    }
+    if let Some(ms) = peer.latency_ms.filter(|v| v.is_finite() && *v >= 0.0) {
+        if ms < 1.0 {
+            parts.push("<1 ms".to_string());
+        } else {
+            parts.push(format!("{:.0} ms", ms.round()));
+        }
+    }
+    parts.join(" · ")
+}
+
+/// The sidebar's status tooltip, matching the Mac client's PeerRow and including EasyTier/latency metadata.
 pub fn peer_tooltip(language: Language, peer: &crate::peer_discovery::Peer) -> String {
     use crate::peer_discovery::ServerState;
     let state = match peer.state {
@@ -94,13 +110,23 @@ pub fn peer_tooltip(language: Language, peer: &crate::peer_discovery::Peer) -> S
         ServerState::Unavailable => Text("DeskMelt Server is not running"),
         ServerState::Offline => Text("offline"),
     };
-    format!("{} — {}", peer.host, pick(language, state))
+    let meta = peer_subtitle(peer);
+    format!("{} ({}) — {}", peer.host, meta, pick(language, state))
 }
 
 // The Add Server window.
 pub const HOST: Text = Text("Host");
 pub const HOST_PROMPT: Text = Text("Tailscale host name or IP");
 pub const PORT: Text = Text("Port");
+pub const SERVER_NAME: Text = Text("Name");
+pub const SERVER_NAME_PROMPT: Text = Text("Optional display name");
+pub const SERVER_NOTES: Text = Text("Notes");
+pub const SERVER_NOTES_PROMPT: Text = Text("Optional notes");
+pub const NETWORK_MODE: Text = Text("Network Mode");
+pub const MODE_EASYTIER: Text = Text("EasyTier");
+pub const MODE_TAILSCALE: Text = Text("Tailscale");
+pub const MODE_LAN: Text = Text("LAN");
+pub const MODE_CUSTOM: Text = Text("Custom");
 pub const PAIRING_CODE: Text = Text("Pairing Code");
 pub const CODE_PROMPT: Text = Text("XXXX-XXXX-XXXX-XXXX");
 pub const CODE_SAVED: Text = Text("Saved");

@@ -34,7 +34,12 @@ public final class HostConnection: Identifiable {
     /// shown on the server (G-94): that one works only once, so it is never saved or sent again.
     @ObservationIgnored private var pairingCode: String
     public private(set) var state: State = .connecting
+    /// Live ping/pong round-trip latency in milliseconds while connected.
+    public private(set) var latencyMs: Double?
     public private(set) var serverName: String?
+    @ObservationIgnored private var pendingDisplayName: String?
+    @ObservationIgnored private var pendingNotes: String?
+    @ObservationIgnored private var pendingNetworkMode: String?
     public private(set) var defaultEncoding: EncodingProfile?
     /// What the server runs on and can do (protocol 15); a Mac with every feature until `helloAck` says otherwise.
     public private(set) var serverPlatform: ServerPlatform = .macOS
@@ -282,13 +287,20 @@ public final class HostConnection: Identifiable {
 
     /// An empty `pairingCode` uses the one saved after the last successful connection to this host.
     init(host: String, port: UInt16, pairingCode: String, platform: any ClientPlatform, settings: ClientSettings,
-         servers: SavedServerStore, iconCache: AppIconCache? = nil) {
+         servers: SavedServerStore, iconCache: AppIconCache? = nil,
+         displayName: String? = nil, notes: String? = nil, networkMode: String? = nil) {
         self.host = host
         self.port = port
         self.platform = platform
         self.settings = settings
         self.servers = servers
         self.iconCache = iconCache
+        let trimmedName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.pendingDisplayName = (trimmedName?.isEmpty == false) ? trimmedName : nil
+        let trimmedNotes = notes?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.pendingNotes = (trimmedNotes?.isEmpty == false) ? trimmedNotes : nil
+        let trimmedMode = networkMode?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.pendingNetworkMode = (trimmedMode?.isEmpty == false) ? trimmedMode : nil
         self.pairingCode = pairingCode.isEmpty ? servers.pairingCode(host: host, port: port) ?? "" : pairingCode
         connection = MessageConnection(host: host, port: port)
         connectionBox.set(connection)
@@ -678,6 +690,7 @@ public final class HostConnection: Identifiable {
             break
         case .closed(let reason):
             lastHeard = 0
+            latencyMs = nil
             hasWindowList = false
             requestedIcons.formIntersection(answeredIcons)
             iconChecksInFlight.removeAll()
@@ -858,8 +871,13 @@ public final class HostConnection: Identifiable {
                 if isRestarted { closeAllWindows() } else { reattachWindows() }
             }
             if let code = ack.pairingCode, !code.isEmpty { pairingCode = code }
-            servers.record(host: host, port: port, pairingCode: pairingCode, name: ack.serverName, serverID: ack.serverID, serverPlatform: ack.platform)
-            serverName = ack.serverName
+            let resolvedName = pendingDisplayName ?? ack.serverName
+            servers.record(host: host, port: port, pairingCode: pairingCode, name: resolvedName, serverID: ack.serverID,
+                           serverPlatform: ack.platform, notes: pendingNotes, networkMode: pendingNetworkMode)
+            serverName = resolvedName
+            pendingDisplayName = nil
+            pendingNotes = nil
+            pendingNetworkMode = nil
             defaultEncoding = ack.defaultEncoding
             refreshWindows()
             send(.setAudio(mode: audioMode))
@@ -1029,6 +1047,9 @@ public final class HostConnection: Identifiable {
             lastClipboardChangeCount = clipboard.write(content)
         case .pong(let clientTime, let serverTime):
             clock.add(clientSent: clientTime, serverTime: serverTime, clientReceived: HostClock.now())
+            if let roundTripNs = clock.lastRoundTrip {
+                latencyMs = Double(roundTripNs) / 1_000_000.0
+            }
             router.setClockOffset(clock.offset)
             audioPlayer.setClockOffset(clock.offset)
             gamepadChannel.setClockOffset(clock.offset)

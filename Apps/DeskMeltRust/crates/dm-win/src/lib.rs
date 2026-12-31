@@ -12,6 +12,7 @@ pub mod d3d;
 pub mod desktop;
 pub mod disk;
 pub mod dpi;
+pub mod easytier;
 pub mod elevated_input;
 pub mod elevated_permission;
 pub mod input;

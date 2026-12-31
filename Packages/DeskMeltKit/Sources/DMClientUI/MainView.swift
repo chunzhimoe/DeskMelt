@@ -232,7 +232,7 @@ private struct ServerSidebar: View {
                     }
                 } header: {
                     HStack {
-                        Text("Tailnet")
+                        Text(L10n.text("Network"))
                         Spacer()
                         Button {
                             peerProvider.refresh(port: TransportDefaults.serverPort)
@@ -241,7 +241,7 @@ private struct ServerSidebar: View {
                         }
                         .buttonStyle(.borderless)
                         .disabled(peerProvider.isRefreshing)
-                        .help(L10n.text("Look for Macs and Windows PCs on your tailnet"))
+                        .help(L10n.text("Look for Macs and Windows PCs on EasyTier or Tailscale"))
                     }
                 }
             }
@@ -291,12 +291,25 @@ private struct ServerRow: View {
             ServerIcon(size: 28, platform: entry.platform)
             VStack(alignment: .leading, spacing: 1) {
                 Text(entry.name).lineLimit(1)
-                Text(verbatim: "\(entry.host):\(entry.port)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(verbatim: subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 4)
+            if let latency = entry.connection?.latencyMs, entry.connection?.state == .connected {
+                Text(verbatim: "\(Int(latency.rounded())) ms")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
             ConnectionIndicator(connection: entry.connection)
         }
         .padding(.vertical, 2)
+    }
+
+    private var subtitle: String {
+        let base = "\(entry.host):\(entry.port)"
+        if let mode = entry.saved?.networkMode, !mode.isEmpty {
+            return "\(base) · \(mode.uppercased())"
+        }
+        return base
     }
 }
 
@@ -308,11 +321,34 @@ private struct PeerRow: View {
             Image(systemName: "desktopcomputer")
                 .frame(width: 28)
                 .foregroundStyle(.secondary)
-            Text(peer.name).lineLimit(1)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(peer.name).lineLimit(1)
+                Text(verbatim: peerSubtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
             Spacer(minLength: 4)
+            if let latency = peer.latencyMs {
+                Text(verbatim: "\(Int(latency.rounded())) ms")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
             StatusDot(color(peer.serverState))
         }
         .help(help(peer))
+    }
+
+    private var peerSubtitle: String {
+        let sourceLabel: String = switch peer.networkSource {
+        case .easytier: "EasyTier"
+        case .tailscale: "Tailscale"
+        case .lan: "LAN"
+        }
+        if let kind = peer.connectionKind, !kind.isEmpty {
+            return "\(sourceLabel) · \(kind)"
+        }
+        return sourceLabel
     }
 
     private func color(_ state: DiscoveredPeer.ServerState) -> Color {
@@ -394,14 +430,28 @@ private struct PeerDetailView: View {
         ContentUnavailableView {
             Label(peer?.name ?? dnsName, systemImage: "desktopcomputer")
         } description: {
-            Text(peer?.serverState == .available
-                 ? L10n.text("DeskMelt Server is running on this machine. Connect with its pairing code, shown in the DeskMelt Server menu.")
-                 : L10n.text("DeskMelt Server does not answer on this machine."))
+            VStack(spacing: 6) {
+                if let peer {
+                    Text(verbatim: peerMetadata(peer))
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+                Text(peer?.serverState == .available
+                     ? L10n.text("DeskMelt Server is running on this machine. Connect with its pairing code, shown in the DeskMelt Server menu.")
+                     : L10n.text("DeskMelt Server does not answer on this machine."))
+            }
         } actions: {
             Button(L10n.text("Connect…"), action: addServer)
                 .buttonStyle(.brand)
                 .disabled(peer?.serverState != .available)
         }
+    }
+
+    private func peerMetadata(_ peer: DiscoveredPeer) -> String {
+        var parts: [String] = [peer.dnsName, peer.networkSource.rawValue.uppercased()]
+        if let kind = peer.connectionKind, !kind.isEmpty { parts.append(kind) }
+        if let latency = peer.latencyMs { parts.append("\(Int(latency.rounded())) ms") }
+        return parts.joined(separator: " · ")
     }
 }
 

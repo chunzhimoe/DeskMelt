@@ -676,11 +676,11 @@ fn check_hello(server: &Server, hello: &Hello, peer: SocketAddr) -> Result<bool,
         return Err(text("error.own_pc", &[]));
     }
     let is_short_code = dm_core::one_time_pairing_code::is_short_code(&hello.pairing_code);
-    let allows_others = server.settings.read().unwrap().allows_other_tailscale_users;
+    let settings = server.settings.read().unwrap().clone();
     if is_short_code {
-        // Tailscale's check first: a peer it refuses must not use up the shown code or count towards its lock
+        // Network/Tailscale check first: a peer it refuses must not use up the shown code or count towards its lock
         // (G-94). The check itself takes the code at once, so two clients cannot both pass with it.
-        server.authorizer.check(peer.ip(), allows_others)?;
+        server.authorizer.check_peer(peer.ip(), &settings)?;
         let outcome = server.one_time_code.check(&hello.pairing_code);
         if outcome != dm_core::one_time_pairing_code::Outcome::Accepted {
             log!("{peer}: six-digit code from {}: {outcome:?}", hello.device_name);
@@ -691,7 +691,7 @@ fn check_hello(server: &Server, hello: &Hello, peer: SocketAddr) -> Result<bool,
     if !dm_core::pairing::matches(&hello.pairing_code, &server.pairing_code.read().unwrap()) {
         return Err(text("error.pairing", &[]));
     }
-    server.authorizer.check(peer.ip(), allows_others)?;
+    server.authorizer.check_peer(peer.ip(), &settings)?;
     Ok(false)
 }
 

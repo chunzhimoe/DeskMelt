@@ -1,6 +1,7 @@
-//! `ServerListener`: one dual-stack TCP socket on the port, accepting loopback and Tailscale addresses only.
+//! `ServerListener`: binds either a custom IPv4/IPv6 bind address or a dual-stack wildcard socket on the configured
+//! port, and enforces `NetworkPolicy` on every accepted connection.
 
-use std::net::{Ipv6Addr, SocketAddr, TcpListener};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::thread;
 
@@ -10,12 +11,34 @@ use super::{Server, session};
 use crate::log;
 
 pub fn listen(server: Arc<Server>) -> std::io::Result<()> {
-    let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
-    socket.set_only_v6(false)?;
-    socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, server.port())).into())?;
+    let port = server.port();
+    let (socket, bound_label) = match server.bind_address() {
+        Some(IpAddr::V4(v4)) => {
+            let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+            socket.bind(&SocketAddr::from((v4, port)).into())?;
+            (socket, format!("{v4}:{port}"))
+        }
+        Some(IpAddr::V6(v6)) => {
+            let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+            socket.set_only_v6(!v6.is_unspecified())?;
+            socket.bind(&SocketAddr::from((v6, port)).into())?;
+            (socket, format!("[{v6}]:{port}"))
+        }
+        None => {
+            let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+            socket.set_only_v6(false)?;
+            socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
+            (socket, format!("port {port}"))
+        }
+    };
     socket.listen(16)?;
     let listener: TcpListener = socket.into();
-    log!("listening on port {}", server.port());
+    let initial_settings = server.settings.read().unwrap().clone();
+    server.authorizer.warm_easytier_async(&initial_settings);
+    log!(
+        "listening on {bound_label} (network mode: {})",
+        initial_settings.network_access_mode
+    );
     thread::Builder::new().name("listener".into()).spawn(move || {
         for stream in listener.incoming() {
             let stream = match stream {
@@ -26,8 +49,12 @@ pub fn listen(server: Arc<Server>) -> std::io::Result<()> {
                 }
             };
             let Ok(peer) = stream.peer_addr() else { continue };
-            if !dm_core::address::is_allowed(peer.ip()) {
-                log!("refused {peer}: not a loopback or Tailscale address");
+            let settings = server.settings.read().unwrap().clone();
+            if !server.authorizer.is_address_allowed(peer.ip(), &settings) {
+                log!(
+                    "refused {peer}: not permitted by network policy ({})",
+                    settings.network_access_mode
+                );
                 continue;
             }
             let server = server.clone();

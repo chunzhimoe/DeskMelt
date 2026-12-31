@@ -3,6 +3,7 @@ import DMLocalization
 import DMProtocol
 import DMSettingsPictures
 import DMTheme
+import DMTransport
 import DMVideo
 import SwiftUI
 
@@ -203,22 +204,66 @@ private struct NetworkTab: View {
     let controller: ServerController
     /// The port as typed. It reaches the settings only while it is a port, so that a half-typed number is not saved.
     @State private var portText = ""
+    @State private var bindAddressText = ""
+    @State private var allowedCidrsText = ""
+    @State private var rpcPortalText = ""
+    @State private var cliPathText = ""
 
     var body: some View {
         @Bindable var settings = controller.settings
         let config = controller.config
         let enteredPort = Self.port(portText)
+        let invalidCidrs = Self.invalidCidrs(in: allowedCidrsText)
         Form {
             Section {
+                Picker(L10n.text("Network Access Mode"), selection: $settings.networkAccessMode) {
+                    Text(L10n.text("EasyTier")).tag(NetworkAccessMode.easytier)
+                    Text(L10n.text("Tailscale")).tag(NetworkAccessMode.tailscale)
+                    Text(L10n.text("Private LAN")).tag(NetworkAccessMode.lan)
+                    Text(L10n.text("Custom CIDRs")).tag(NetworkAccessMode.custom)
+                }
+                if settings.networkAccessMode == .easytier {
+                    Toggle(L10n.text("Also Allow Tailscale Peers"), isOn: $settings.allowTailscaleAlongside)
+                }
+                if settings.networkAccessMode == .lan {
+                    Label(L10n.text("Private LAN traffic is currently unencrypted TCP; use EasyTier or Tailscale on untrusted networks."),
+                          systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(DeskMeltTheme.warning)
+                }
+                TextField(L10n.text("Allowed CIDRs"), text: $allowedCidrsText, prompt: Text("10.144.144.0/24, 10.126.126.0/24"))
+                    .onChange(of: allowedCidrsText) { _, text in
+                        settings.allowedCidrs = Self.parseCidrs(text)
+                    }
+            } header: {
+                Text(L10n.text("Access Policy"))
+            } footer: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(L10n.text("Comma-separated IPv4/IPv6 CIDR ranges or single IPs. Loopback (127.0.0.1 / ::1) is always allowed."))
+                    if !invalidCidrs.isEmpty {
+                        Text(L10n.text("Ignored invalid CIDR entries: \(invalidCidrs.joined(separator: ", "))"))
+                            .foregroundStyle(DeskMeltTheme.danger)
+                    }
+                }
+            }
+            Section {
+                TextField(L10n.text("Bind Address"), text: $bindAddressText, prompt: Text(L10n.text("All interfaces (optional, e.g. 10.126.126.1)")))
+                    .disabled(config.isBindAddressOverridden)
+                    .onChange(of: bindAddressText) { _, text in
+                        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        settings.bindAddress = trimmed.isEmpty ? nil : trimmed
+                    }
                 TextField(L10n.text("Port"), text: $portText)
                     .disabled(config.isPortOverridden)
                     .onChange(of: portText) { _, text in
                         if let port = Self.port(text) { settings.port = port }
                     }
                 LabeledContent(L10n.text("Status"), value: controller.statusText)
+            } header: {
+                Text(L10n.text("Listener"))
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(L10n.text("A new port takes effect after DeskMelt Server is restarted. Clients connect only through Tailscale or from this Mac."))
+                    Text(L10n.text("Bind address and port changes take effect after DeskMelt Server is restarted."))
                     if config.isPortOverridden {
                         Text(L10n.text("This instance uses port \(String(config.port)), set at launch."))
                     } else if enteredPort == nil {
@@ -228,14 +273,48 @@ private struct NetworkTab: View {
                     }
                 }
             }
+            Section {
+                TextField(L10n.text("EasyTier RPC Portal"), text: $rpcPortalText, prompt: Text("127.0.0.1:15888 / 127.0.0.1:15999"))
+                    .onChange(of: rpcPortalText) { _, text in
+                        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        settings.easyTierRpcPortal = trimmed.isEmpty ? nil : trimmed
+                    }
+                TextField(L10n.text("EasyTier CLI Path"), text: $cliPathText, prompt: Text("/opt/homebrew/bin/easytier-cli"))
+                    .onChange(of: cliPathText) { _, text in
+                        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        settings.easyTierCliPath = trimmed.isEmpty ? nil : trimmed
+                    }
+            } header: {
+                Text(L10n.text("EasyTier Integration"))
+            } footer: {
+                Text(L10n.text("Leave empty to auto-detect easytier-cli and probe both 127.0.0.1:15888 (CLI daemon) and 127.0.0.1:15999 (EasyTier GUI)."))
+            }
         }
         .formStyle(.grouped)
-        .onAppear { portText = String(config.isPortOverridden ? Int(config.port) : settings.port) }
+        .onAppear {
+            portText = String(config.isPortOverridden ? Int(config.port) : settings.port)
+            bindAddressText = (config.isBindAddressOverridden ? config.bindAddress : settings.bindAddress) ?? ""
+            allowedCidrsText = settings.allowedCidrs.joined(separator: ", ")
+            rpcPortalText = settings.easyTierRpcPortal ?? ""
+            cliPathText = settings.easyTierCliPath ?? ""
+        }
     }
 
     /// `text` as a port number: 1 to 65535.
     private static func port(_ text: String) -> Int? {
         Int(text.trimmingCharacters(in: .whitespaces)).flatMap { (1...65535).contains($0) ? $0 : nil }
+    }
+
+    private static func parseCidrs(_ text: String) -> [String] {
+        text.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && CIDRPrefix($0) != nil }
+    }
+
+    private static func invalidCidrs(in text: String) -> [String] {
+        text.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && CIDRPrefix($0) == nil }
     }
 }
 
@@ -273,6 +352,7 @@ private struct PermissionsTab: View {
 private struct AboutTab: View {
     @State private var hevcEncode: VideoEncodeSupport?
     @State private var h264Encode: VideoEncodeSupport?
+    @State private var easyTier: EasyTierProbeStatus?
     @State private var tailscale: TailscaleProbeStatus?
 
     var body: some View {
@@ -290,11 +370,14 @@ private struct AboutTab: View {
             serverIcon
         }
         .task {
+            let snapshot = ServerSettings.current.withLock { $0 }
             async let hevc = Task.detached(priority: .utility) { VideoHardwareCapabilities.encodeSupport(for: .hevc) }.value
             async let h264 = Task.detached(priority: .utility) { VideoHardwareCapabilities.encodeSupport(for: .h264) }.value
+            async let et = EasyTierCLI.probeStatus(cliPath: snapshot.easyTierCliPath, rpcPortal: snapshot.easyTierRpcPortal)
             async let ts = TailscaleCLI.probeStatus()
             hevcEncode = await hevc
             h264Encode = await h264
+            easyTier = await et
             tailscale = await ts
         }
     }
@@ -316,8 +399,24 @@ private struct AboutTab: View {
             SystemInfoRow(id: "os", label: L10n.text("OS"), value: SystemInfoOS.current(virtualMachineLabel: L10n.text("Virtual Machine"))),
             encodeRow(id: "hevc", label: L10n.text("HEVC Encode"), support: hevcEncode),
             encodeRow(id: "h264", label: L10n.text("H.264 Encode"), support: h264Encode),
+            easyTierRow(easyTier),
             tailscaleRow(tailscale),
         ]
+    }
+
+    private func easyTierRow(_ status: EasyTierProbeStatus?) -> SystemInfoRow {
+        switch status {
+        case nil:
+            SystemInfoRow(id: "easytier", label: L10n.text("EasyTier"), value: L10n.text("Checking…"))
+        case .connected(let address, let peerCount):
+            SystemInfoRow(id: "easytier", label: L10n.text("EasyTier"), value: L10n.text("Connected (\(address), \(peerCount) peers)"), tone: .success)
+        case .noVirtualIP:
+            SystemInfoRow(id: "easytier", label: L10n.text("EasyTier"), value: L10n.text("No Virtual IP"), tone: .warning)
+        case .notRunning:
+            SystemInfoRow(id: "easytier", label: L10n.text("EasyTier"), value: L10n.text("Not Running"), tone: .warning)
+        case .notInstalled:
+            SystemInfoRow(id: "easytier", label: L10n.text("EasyTier"), value: L10n.text("CLI Not Installed"), tone: .neutral)
+        }
     }
 
     private func encodeRow(id: String, label: String, support: VideoEncodeSupport?) -> SystemInfoRow {

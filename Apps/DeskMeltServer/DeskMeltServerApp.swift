@@ -81,7 +81,11 @@ final class ServerController {
             })
         listener.start()
         self.listener = listener
-        settings.onChange = { [weak self] in self?.updateSleepPrevention() }
+        Task { await PeerAuthorizer.shared.refreshEasyTierSubnets(force: true) }
+        settings.onChange = { [weak self] in
+            self?.updateSleepPrevention()
+            Task { await PeerAuthorizer.shared.refreshEasyTierSubnets(force: true) }
+        }
         ServerClipboard.shared.start(hasClients: { [weak self] in (self?.clientCount ?? 0) > 0 },
                                      send: { content in listener.broadcast(.clipboard(content)) })
         CursorMonitor.shared.start(hasClients: { [weak self] in (self?.clientCount ?? 0) > 0 },
@@ -98,7 +102,12 @@ final class ServerController {
     var statusText: String {
         switch listenerState {
         case .starting: L10n.text("Starting…")
-        case .listening: L10n.text("Listening on port \(String(config.port))")
+        case .listening:
+            if let bind = config.bindAddress, !bind.isEmpty {
+                L10n.text("Listening on \(bind):\(String(config.port))")
+            } else {
+                L10n.text("Listening on port \(String(config.port))")
+            }
         case .failed(let message): L10n.text("Not listening: \(message)")
         }
     }

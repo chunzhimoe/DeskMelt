@@ -3,19 +3,22 @@
 
 use std::fs;
 use std::io;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use crate::encoding::{Capabilities, CodecChoice};
 use dm_core::keymap::CommandKeyMapping;
+use dm_core::network_policy::{Cidr, NetworkAccessMode, NetworkPolicy};
 use dm_protocol::{DEFAULT_SERVER_PORT, EncodingProfile, Scale};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// `--instance NAME`, `--port N` and `-DMNoWelcome`, so that a second server can run beside the first for testing.
+/// `--instance NAME`, `--port N`, `--bind ADDR` and `-DMNoWelcome`, so that a second server can run beside the first for testing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InstanceArguments {
     pub instance: Option<String>,
     pub port: Option<u16>,
+    pub bind: Option<IpAddr>,
     pub suppress_welcome: bool,
 }
 
@@ -28,6 +31,7 @@ impl InstanceArguments {
         Self {
             instance: value("--instance").filter(|name| !name.is_empty()),
             port: value("--port").and_then(|port| port.parse().ok()),
+            bind: value("--bind").and_then(|addr| addr.trim().parse().ok()),
             suppress_welcome: arguments.iter().any(|argument| argument == "-DMNoWelcome"),
         }
     }
@@ -115,6 +119,20 @@ pub struct Settings {
     pub keeps_screen_unlocked: bool,
     /// Whether the user has completed the first-run setup guide (`hasCompletedSetup` on the Mac server).
     pub has_completed_setup: bool,
+    /// Network access control mode (`easytier`, `tailscale`, `lan`, `custom`).
+    pub network_access_mode: NetworkAccessMode,
+    /// Extra CIDR ranges allowed by `network_access_mode` (e.g. `"10.144.144.0/24"`).
+    pub allowed_cidrs: Vec<String>,
+    /// Whether Tailscale ranges are also permitted when running in `EasyTier` mode.
+    pub allow_tailscale_alongside: bool,
+    /// Optional explicit IP address to bind the TCP listener to (`None` or empty = dual-stack wildcard).
+    pub bind_address: Option<String>,
+    /// Preferred listen port (additive alias kept in sync with `port`; defaults to 47800).
+    pub listen_port: u16,
+    /// Optional custom EasyTier RPC portal (e.g. `"127.0.0.1:15999"`).
+    pub easytier_rpc_portal: Option<String>,
+    /// Optional custom path to `easytier-cli.exe`.
+    pub easytier_cli_path: Option<String>,
 }
 
 impl Default for Settings {
@@ -132,6 +150,13 @@ impl Default for Settings {
             file_save_folder: String::new(),
             keeps_screen_unlocked: false,
             has_completed_setup: false,
+            network_access_mode: NetworkAccessMode::EasyTier,
+            allowed_cidrs: Vec::new(),
+            allow_tailscale_alongside: false,
+            bind_address: None,
+            listen_port: DEFAULT_SERVER_PORT,
+            easytier_rpc_portal: None,
+            easytier_cli_path: None,
         }
     }
 }
@@ -170,6 +195,32 @@ impl Settings {
         if self.server_name.trim().is_empty() { computer_name.to_string() } else { self.server_name.clone() }
     }
 
+    /// Resolves the configured listen port, honoring `listen_port` when customized and preserving legacy `port`.
+    pub fn effective_port(&self) -> u16 {
+        if self.listen_port != DEFAULT_SERVER_PORT && self.listen_port != 0 {
+            self.listen_port
+        } else if self.port != 0 {
+            self.port
+        } else {
+            DEFAULT_SERVER_PORT
+        }
+    }
+
+    /// Parses `bind_address` when set and non-empty.
+    pub fn parsed_bind_address(&self) -> Result<Option<IpAddr>, String> {
+        parse_bind_address(self.bind_address.as_deref())
+    }
+
+    /// Builds the `NetworkPolicy` corresponding to these settings and any dynamically discovered EasyTier CIDRs.
+    pub fn network_policy(&self, dynamic_easytier_cidrs: Vec<Cidr>) -> NetworkPolicy {
+        NetworkPolicy::from_strings(
+            self.network_access_mode,
+            &self.allowed_cidrs,
+            dynamic_easytier_cidrs,
+            self.allow_tailscale_alongside,
+        )
+    }
+
     /// What `helloAck` offers. Low latency, at the monitor's own scale (S13: the Intel encoders keep up at 1440p60).
     pub fn encoding(&self, capabilities: &Capabilities) -> EncodingProfile {
         EncodingProfile {
@@ -183,6 +234,18 @@ impl Settings {
 
 pub fn settings_path(base: &Path, arguments: &InstanceArguments) -> PathBuf {
     base.join(arguments.folder_name()).join("settings.json")
+}
+
+/// Parses an optional bind address string (`None` or blank means dual-stack wildcard).
+pub fn parse_bind_address(raw: Option<&str>) -> Result<Option<IpAddr>, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    trimmed
+        .trim_matches(['[', ']'])
+        .parse::<IpAddr>()
+        .map(Some)
+        .map_err(|_| format!("invalid bind address: {trimmed}"))
 }
 
 #[cfg(test)]
@@ -209,12 +272,51 @@ mod tests {
 
     #[test]
     fn parses_instance_and_port() {
-        let parsed = InstanceArguments::parse(&arguments("--instance test --port 47801"));
-        assert_eq!(parsed, InstanceArguments { instance: Some("test".into()), port: Some(47801), suppress_welcome: false });
+        let parsed = InstanceArguments::parse(&arguments("--instance test --port 47801 --bind 10.126.126.1"));
+        assert_eq!(
+            parsed,
+            InstanceArguments {
+                instance: Some("test".into()),
+                port: Some(47801),
+                bind: Some("10.126.126.1".parse().unwrap()),
+                suppress_welcome: false,
+            }
+        );
         assert_eq!(parsed.folder_name(), "test");
         assert_eq!(InstanceArguments::parse(&[]).folder_name(), "default");
-        assert_eq!(InstanceArguments::parse(&arguments("--port nope")).port, None);
+        assert_eq!(InstanceArguments::parse(&arguments("--port nope --bind nope")).port, None);
+        assert_eq!(InstanceArguments::parse(&arguments("--port nope --bind nope")).bind, None);
         assert!(InstanceArguments::parse(&arguments("-DMNoWelcome")).suppress_welcome);
+    }
+
+    #[test]
+    fn network_settings_default_and_round_trip() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.network_access_mode, NetworkAccessMode::EasyTier);
+        assert_eq!(defaults.listen_port, DEFAULT_SERVER_PORT);
+        assert_eq!(defaults.effective_port(), DEFAULT_SERVER_PORT);
+        assert!(defaults.allowed_cidrs.is_empty());
+        assert_eq!(defaults.bind_address, None);
+        assert_eq!(defaults.easytier_rpc_portal, None);
+        assert_eq!(defaults.easytier_cli_path, None);
+
+        let json = r#"{
+            "networkAccessMode": "custom",
+            "allowedCidrs": ["10.144.144.0/24"],
+            "bindAddress": "10.144.144.2",
+            "listenPort": 48000,
+            "easytierRpcPortal": "127.0.0.1:15999",
+            "easytierCliPath": "C:\\easytier\\easytier-cli.exe",
+            "allowsOtherTailscaleUsers": true
+        }"#;
+        let parsed: Settings = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.network_access_mode, NetworkAccessMode::Custom);
+        assert_eq!(parsed.allowed_cidrs, vec!["10.144.144.0/24"]);
+        assert_eq!(parsed.parsed_bind_address().unwrap(), Some("10.144.144.2".parse().unwrap()));
+        assert_eq!(parsed.effective_port(), 48000);
+        assert_eq!(parsed.easytier_rpc_portal.as_deref(), Some("127.0.0.1:15999"));
+        assert_eq!(parsed.easytier_cli_path.as_deref(), Some(r"C:\easytier\easytier-cli.exe"));
+        assert!(parsed.allows_other_tailscale_users);
     }
 
     #[test]

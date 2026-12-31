@@ -715,6 +715,46 @@
       ]
     },
     {
+      "id": "P-network-policy",
+      "title": "Server: mode-aware network access policy and CIDR matching (Tailscale, EasyTier, LAN, Custom)",
+      "status": "fixture",
+      "fixtures": [
+        "transport/network-policy.json"
+      ],
+      "swift": [
+        {
+          "path": "Packages/DeskMeltKit/Sources/DMTransport/NetworkPolicy.swift",
+          "symbol": "isAllowed"
+        }
+      ],
+      "rust": [
+        {
+          "path": "Apps/DeskMeltRust/crates/dm-core/src/network_policy.rs",
+          "symbol": "is_allowed"
+        }
+      ]
+    },
+    {
+      "id": "P-easytier-status",
+      "title": "EasyTier CLI JSON parser for peers and local node (single and multi-instance)",
+      "status": "fixture",
+      "fixtures": [
+        "transport/easytier-status.json"
+      ],
+      "swift": [
+        {
+          "path": "Packages/DeskMeltKit/Sources/DMTransport/EasyTierStatus.swift",
+          "symbol": "parsePeers"
+        }
+      ],
+      "rust": [
+        {
+          "path": "Apps/DeskMeltRust/crates/dm-core/src/easytier.rs",
+          "symbol": "parse_peers_json"
+        }
+      ]
+    },
+    {
       "id": "P-local-ime",
       "title": "Client: who gets a hardware key with the local input method (rules mobile / mac / windows)",
       "status": "fixture",

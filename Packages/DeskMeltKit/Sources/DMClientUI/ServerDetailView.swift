@@ -11,6 +11,10 @@ struct ServerDetailView: View {
     @Binding var searchText: String
     @State private var isUnlocking = false
     @State private var isChoosingWidgets = false
+    @State private var isEditingDetails = false
+    @State private var editName = ""
+    @State private var editNotes = ""
+    @State private var editNetworkMode = ""
     @State private var hint: OnboardingHint?
     @Environment(\.allowsMainScreenHints) private var allowsHints
     @Environment(\.startControlsOnly) private var startControlsOnly
@@ -85,6 +89,31 @@ struct ServerDetailView: View {
                 UnlockView(serverName: entry.name) { connection.unlock(password: $0) }
             }
         }
+        .sheet(isPresented: $isEditingDetails) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(L10n.text("Edit Server Details")).font(.headline)
+                Form {
+                    TextField(L10n.text("Device Name"), text: $editName)
+                    TextField(L10n.text("Network Mode"), text: $editNetworkMode, prompt: Text("easytier / tailscale / lan / custom"))
+                    TextField(L10n.text("Notes"), text: $editNotes, prompt: Text(L10n.text("Optional")))
+                }
+                .formStyle(.grouped)
+                HStack {
+                    Spacer()
+                    Button(L10n.text("Cancel"), role: .cancel) { isEditingDetails = false }
+                    Button(L10n.text("Save")) {
+                        manager.servers.updateMetadata(host: entry.host, port: entry.port,
+                                                       name: editName, notes: editNotes, networkMode: editNetworkMode)
+                        isEditingDetails = false
+                    }
+                    .buttonStyle(.brand)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 16)
+            }
+            .padding(.top, 16)
+            .frame(minWidth: 360)
+        }
     }
 
     /// The server screen's one-time hint, unless one is up or it was seen.
@@ -112,12 +141,31 @@ struct ServerDetailView: View {
                     }
                     Text(entry.name).font(.title2.weight(.semibold)).lineLimit(1)
                     StatePill(connection: entry.connection).fixedSize()
+                    if let latency = entry.connection?.latencyMs, entry.connection?.state == .connected {
+                        Text(verbatim: "\(Int(latency.rounded())) ms")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    if let mode = entry.saved?.networkMode, !mode.isEmpty {
+                        Text(verbatim: mode.uppercased())
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.quaternary.opacity(0.6), in: Capsule())
+                    }
                 }
                 Text(verbatim: "\(entry.host):\(entry.port)")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                if let notes = entry.saved?.notes, !notes.isEmpty {
+                    Text(notes)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
                 if let detail = encodingDescription {
                     Text(detail)
                         .font(.callout)
@@ -126,6 +174,18 @@ struct ServerDetailView: View {
                 }
             }
             Spacer()
+            if let saved = entry.saved {
+                Button {
+                    editName = saved.name ?? entry.name
+                    editNotes = saved.notes ?? ""
+                    editNetworkMode = saved.networkMode ?? ""
+                    isEditingDetails = true
+                } label: {
+                    Image(systemName: "pencil")
+                }
+                .buttonStyle(.borderless)
+                .help(L10n.text("Edit Server Details"))
+            }
             actions
         }
         .cardStyle(padding: 20)

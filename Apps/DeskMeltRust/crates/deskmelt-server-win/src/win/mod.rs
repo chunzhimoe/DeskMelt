@@ -24,6 +24,7 @@ pub mod known_folder;
 pub mod log;
 pub mod loopback;
 pub mod menu;
+pub mod network_auth;
 pub mod notifications;
 pub mod pairing_qr;
 pub mod pairing_short_code;

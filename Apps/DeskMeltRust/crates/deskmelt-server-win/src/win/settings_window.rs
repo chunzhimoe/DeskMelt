@@ -10,6 +10,7 @@
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
+use dm_core::network_policy::NetworkAccessMode;
 use dm_protocol::VideoCodec;
 use dm_win::updater;
 use windows::Graphics::Capture::GraphicsCaptureSession;
@@ -78,6 +79,8 @@ const WHEEL_STEP: f32 = 52.0;
 
 const ID_NAME_EDIT: usize = 110;
 const ID_PORT_EDIT: usize = 140;
+const ID_BIND_EDIT: usize = 141;
+const ID_CIDRS_EDIT: usize = 142;
 const STATUS_TIMER: usize = 1;
 const COPIED_TIMER: usize = 2;
 const SYSINFO_COPIED_TIMER: usize = 3;
@@ -125,6 +128,10 @@ enum Action {
     ToggleForwardNotifications,
     CodecMenu,
     FrameRateMenu,
+    NetworkModeMenu,
+    ToggleAllowTailscaleAlongside,
+    EditBindAddress,
+    EditAllowedCidrs,
     EditPort,
     OpenSettingsFolder,
     RequestNotificationAccess,
@@ -147,9 +154,13 @@ struct State {
     hwnd: HWND,
     name_edit: HWND,
     port_edit: HWND,
+    bind_edit: HWND,
+    cidrs_edit: HWND,
     edit_font: HFONT,
     name_edit_bounds: Option<(i32, i32, i32, i32)>,
     port_edit_bounds: Option<(i32, i32, i32, i32)>,
+    bind_edit_bounds: Option<(i32, i32, i32, i32)>,
+    cidrs_edit_bounds: Option<(i32, i32, i32, i32)>,
     scale: f32,
     dark: bool,
     contrast: Option<SystemColors>,
@@ -178,6 +189,10 @@ struct State {
     forwards_notifications: bool,
     codec: CodecChoice,
     max_frame_rate: i64,
+    network_access_mode: NetworkAccessMode,
+    allow_tailscale_alongside: bool,
+    easytier_rpc_portal: String,
+    easytier_cli_path: String,
     status_text: String,
     network_note_text: String,
     capture_supported: bool,
@@ -187,6 +202,7 @@ struct State {
     os_text: String,
     vigem_installed: Option<bool>,
     tailscale_status: Option<dm_win::tailscale::ProbeStatus>,
+    easytier_status: Option<dm_win::easytier::ProbeStatus>,
     probe_in_flight: bool,
     sysinfo_copied: bool,
     last_update_check: Option<u64>,
@@ -213,29 +229,32 @@ thread_local! {
 struct SystemProbeResult {
     vigem_installed: bool,
     tailscale: dm_win::tailscale::ProbeStatus,
+    easytier: dm_win::easytier::ProbeStatus,
 }
 
 static PROBE_RESULT: Mutex<Option<SystemProbeResult>> = Mutex::new(None);
 static NOTIFICATION_RESULT: Mutex<Option<notifications::Access>> = Mutex::new(None);
 
 fn spawn_system_probe(hwnd: HWND) {
-    let should_start = WINDOW.with(|slot| {
+    let config = WINDOW.with(|slot| {
         let mut slot = slot.borrow_mut();
-        let Some(state) = slot.as_mut() else { return false };
+        let state = slot.as_mut()?;
         if state.probe_in_flight {
-            return false;
+            return None;
         }
         state.probe_in_flight = true;
-        true
+        let settings = state.server.settings.read().unwrap().clone();
+        Some((settings.easytier_cli_path, settings.easytier_rpc_portal))
     });
-    if !should_start {
+    let Some((cli_path, rpc_portal)) = config else {
         return;
-    }
+    };
     let raw_hwnd = hwnd.0 as isize;
     let _ = std::thread::Builder::new().name("settings-system-probe".into()).spawn(move || {
         let vigem_installed = vigem::is_available();
         let tailscale = dm_win::tailscale::probe_status();
-        *PROBE_RESULT.lock().unwrap() = Some(SystemProbeResult { vigem_installed, tailscale });
+        let easytier = dm_win::easytier::probe_status(cli_path.as_deref(), rpc_portal.as_deref());
+        *PROBE_RESULT.lock().unwrap() = Some(SystemProbeResult { vigem_installed, tailscale, easytier });
         unsafe {
             let _ = PostMessageW(Some(HWND(raw_hwnd as *mut _)), WM_SYSTEM_PROBE, WPARAM(0), LPARAM(0));
         }
@@ -315,13 +334,28 @@ pub fn open(server: Arc<Server>) -> Result<()> {
 
 /// Route keyboard navigation through the tray's message loop while preserving IME input in EDIT fields.
 pub fn translate_message(message: &MSG) -> bool {
-    let handles = WINDOW.with(|slot| slot.borrow().as_ref().map(|s| (s.hwnd, s.name_edit, s.port_edit)));
-    let Some((hwnd, name_edit, port_edit)) = handles else { return false };
-    if message.hwnd != hwnd && message.hwnd != name_edit && message.hwnd != port_edit {
+    let handles = WINDOW.with(|slot| slot.borrow().as_ref().map(|s| (s.hwnd, s.name_edit, s.port_edit, s.bind_edit, s.cidrs_edit)));
+    let Some((hwnd, name_edit, port_edit, bind_edit, cidrs_edit)) = handles else { return false };
+    let edit_action = |target: HWND| {
+        if target == name_edit {
+            Some(Action::EditName)
+        } else if target == port_edit {
+            Some(Action::EditPort)
+        } else if target == bind_edit {
+            Some(Action::EditBindAddress)
+        } else if target == cidrs_edit {
+            Some(Action::EditAllowedCidrs)
+        } else {
+            None
+        }
+    };
+    let is_edit = edit_action(message.hwnd).is_some();
+    if message.hwnd != hwnd && !is_edit {
         return false;
     }
-    if message.message == WM_LBUTTONDOWN && (message.hwnd == name_edit || message.hwnd == port_edit) {
-        let action = if message.hwnd == name_edit { Action::EditName } else { Action::EditPort };
+    if message.message == WM_LBUTTONDOWN
+        && let Some(action) = edit_action(message.hwnd)
+    {
         WINDOW.with(|slot| {
             if let Some(state) = slot.borrow_mut().as_mut() {
                 state.shows_keyboard_focus = false;
@@ -342,7 +376,7 @@ pub fn translate_message(message: &MSG) -> bool {
     let shift = held(VK_SHIFT.0 as i32);
 
     if key == VK_ESCAPE.0 {
-        if (message.hwnd == name_edit || message.hwnd == port_edit) && is_ime_composing(message.hwnd) {
+        if is_edit && is_ime_composing(message.hwnd) {
             return false;
         }
         close_window();
@@ -350,11 +384,10 @@ pub fn translate_message(message: &MSG) -> bool {
     }
 
     if key == VK_TAB.0 {
-        if (message.hwnd == name_edit || message.hwnd == port_edit) && is_ime_composing(message.hwnd) {
+        if is_edit && is_ime_composing(message.hwnd) {
             return false;
         }
-        if message.hwnd == name_edit || message.hwnd == port_edit {
-            let action = if message.hwnd == name_edit { Action::EditName } else { Action::EditPort };
+        if let Some(action) = edit_action(message.hwnd) {
             WINDOW.with(|slot| {
                 if let Some(state) = slot.borrow_mut().as_mut() {
                     state.focus = Some(action);
@@ -491,7 +524,7 @@ fn create(server: Arc<Server>) -> Result<()> {
         let _ = SetWindowTheme(w, w!(""), w!(""));
         w
     };
-    let port_str = server.arguments.port.unwrap_or(settings.port).to_string();
+    let port_str = server.arguments.port.unwrap_or_else(|| settings.effective_port()).to_string();
     let port_edit = unsafe {
         let w = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -512,6 +545,58 @@ fn create(server: Arc<Server>) -> Result<()> {
         if server.arguments.port.is_some() {
             let _ = EnableWindow(w, false);
         }
+        let _ = SetWindowTheme(w, w!(""), w!(""));
+        w
+    };
+    let bind_str = server
+        .arguments
+        .bind
+        .map(|ip| ip.to_string())
+        .or_else(|| settings.bind_address.clone())
+        .unwrap_or_default();
+    let bind_edit = unsafe {
+        let w = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("EDIT"),
+            &HSTRING::from(bind_str.as_str()),
+            WS_CHILD | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            0,
+            0,
+            100,
+            24,
+            Some(hwnd),
+            Some(HMENU(ID_BIND_EDIT as *mut _)),
+            Some(instance.into()),
+            None,
+        )?;
+        SendMessageW(w, WM_SETFONT, Some(WPARAM(edit_font.0 as usize)), Some(LPARAM(1)));
+        let hint = HSTRING::from(text("settings.bind_address_placeholder", &[]));
+        SendMessageW(w, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(hint.as_ptr() as isize)));
+        if server.arguments.bind.is_some() {
+            let _ = EnableWindow(w, false);
+        }
+        let _ = SetWindowTheme(w, w!(""), w!(""));
+        w
+    };
+    let cidrs_str = settings.allowed_cidrs.join(", ");
+    let cidrs_edit = unsafe {
+        let w = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("EDIT"),
+            &HSTRING::from(cidrs_str.as_str()),
+            WS_CHILD | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            0,
+            0,
+            100,
+            24,
+            Some(hwnd),
+            Some(HMENU(ID_CIDRS_EDIT as *mut _)),
+            Some(instance.into()),
+            None,
+        )?;
+        SendMessageW(w, WM_SETFONT, Some(WPARAM(edit_font.0 as usize)), Some(LPARAM(1)));
+        let hint = HSTRING::from(text("settings.allowed_cidrs_placeholder", &[]));
+        SendMessageW(w, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(hint.as_ptr() as isize)));
         let _ = SetWindowTheme(w, w!(""), w!(""));
         w
     };
@@ -541,9 +626,13 @@ fn create(server: Arc<Server>) -> Result<()> {
         hwnd,
         name_edit,
         port_edit,
+        bind_edit,
+        cidrs_edit,
         edit_font,
         name_edit_bounds: None,
         port_edit_bounds: None,
+        bind_edit_bounds: None,
+        cidrs_edit_bounds: None,
         scale,
         dark,
         contrast,
@@ -571,6 +660,10 @@ fn create(server: Arc<Server>) -> Result<()> {
         forwards_notifications: settings.forwards_notifications,
         codec: settings.codec,
         max_frame_rate: settings.max_frame_rate,
+        network_access_mode: settings.network_access_mode,
+        allow_tailscale_alongside: settings.allow_tailscale_alongside,
+        easytier_rpc_portal: settings.easytier_rpc_portal.unwrap_or_default(),
+        easytier_cli_path: settings.easytier_cli_path.unwrap_or_default(),
         status_text,
         network_note_text,
         capture_supported,
@@ -580,6 +673,7 @@ fn create(server: Arc<Server>) -> Result<()> {
         os_text,
         vigem_installed: None,
         tailscale_status: None,
+        easytier_status: None,
         probe_in_flight: false,
         sysinfo_copied: false,
         last_update_check: updater::last_check(),
@@ -632,7 +726,7 @@ fn compute_network_texts(server: &Server) -> (String, String) {
     if let Some(port) = server.arguments.port {
         note.push('\n');
         note.push_str(&text("settings.port_override", &[("port", port.to_string())]));
-    } else if server.settings.read().unwrap().port != server.port() {
+    } else if server.settings.read().unwrap().effective_port() != server.port() {
         note.push('\n');
         note.push_str(&text("settings.restart_pending", &[]));
     }
@@ -698,13 +792,15 @@ fn apply_appearance() {
         state.contrast = contrast;
         state.target = None;
         state.about_bitmap = None;
-        Some((state.hwnd, state.name_edit, state.port_edit, dark))
+        Some((state.hwnd, state.name_edit, state.port_edit, state.bind_edit, state.cidrs_edit, dark))
     });
-    if let Some((hwnd, name_edit, port_edit, dark)) = data {
+    if let Some((hwnd, name_edit, port_edit, bind_edit, cidrs_edit, dark)) = data {
         dm_win::theme::set_dark_title_bar(hwnd, dark);
         invalidate(hwnd);
         invalidate(name_edit);
         invalidate(port_edit);
+        invalidate(bind_edit);
+        invalidate(cidrs_edit);
     }
 }
 
@@ -726,10 +822,12 @@ fn apply_dpi(window: HWND, dpi: u32, suggested: Option<RECT>) {
         state.max_height = wanted_height.max(min_height);
         state.name_edit_bounds = None;
         state.port_edit_bounds = None;
+        state.bind_edit_bounds = None;
+        state.cidrs_edit_bounds = None;
         let old_font = if new_font.is_invalid() { None } else { Some(std::mem::replace(&mut state.edit_font, new_font)) };
-        Some((state.target.clone(), state.name_edit, state.port_edit, old_font, fixed_width, min_height))
+        Some((state.target.clone(), state.name_edit, state.port_edit, state.bind_edit, state.cidrs_edit, old_font, fixed_width, min_height))
     });
-    let Some((target, name_edit, port_edit, old_font, fixed_width, min_height)) = data else {
+    let Some((target, name_edit, port_edit, bind_edit, cidrs_edit, old_font, fixed_width, min_height)) = data else {
         if !new_font.is_invalid() {
             unsafe {
                 let _ = DeleteObject(new_font.into());
@@ -742,8 +840,9 @@ fn apply_dpi(window: HWND, dpi: u32, suggested: Option<RECT>) {
     }
     if let Some(old_font) = old_font {
         unsafe {
-            SendMessageW(name_edit, WM_SETFONT, Some(WPARAM(new_font.0 as usize)), Some(LPARAM(1)));
-            SendMessageW(port_edit, WM_SETFONT, Some(WPARAM(new_font.0 as usize)), Some(LPARAM(1)));
+            for edit in [name_edit, port_edit, bind_edit, cidrs_edit] {
+                SendMessageW(edit, WM_SETFONT, Some(WPARAM(new_font.0 as usize)), Some(LPARAM(1)));
+            }
             let _ = DeleteObject(old_font.into());
         }
     }
@@ -802,9 +901,10 @@ fn measure_page_height(state: &State, page: usize) -> f32 {
             }
         }
         3 => {
-            // Network
+            // Network: Mode, optional Allow Tailscale, Bind Address, Allowed CIDRs, Port, Status + Settings Folder
             let n1 = measure_wrapped_height(w, &f.note, &state.network_note_text, CONTENT_WIDTH - 8.0);
-            y += 96.0 + 6.0 + n1 + SECTION_GAP + 48.0 + SECTION_GAP;
+            let rows = if state.network_access_mode == NetworkAccessMode::EasyTier { 6.0 } else { 5.0 };
+            y += 48.0 * rows + 6.0 + n1 + SECTION_GAP + 48.0 + SECTION_GAP;
         }
         4 => {
             // Permissions
@@ -1014,6 +1114,17 @@ fn server_system_info_rows(state: &State) -> Vec<(String, String, InfoTone)> {
     };
     rows.push((text("settings.virtual_gamepad", &[]), vigem_value, vigem_tone));
 
+    let (et_value, et_tone) = match &state.easytier_status {
+        None => (text("settings.checking", &[]), InfoTone::Neutral),
+        Some(dm_win::easytier::ProbeStatus::Connected { address, peer_count }) => (
+            text("settings.easytier_connected", &[("address", address.clone()), ("peers", peer_count.to_string())]),
+            InfoTone::Success,
+        ),
+        Some(dm_win::easytier::ProbeStatus::NotRunning) => (text("settings.not_running", &[]), InfoTone::Warning),
+        Some(dm_win::easytier::ProbeStatus::NotInstalled) => (text("settings.not_installed", &[]), InfoTone::Neutral),
+    };
+    rows.push((text("settings.easytier", &[]), et_value, et_tone));
+
     let (ts_value, ts_tone) = match &state.tailscale_status {
         None => (text("settings.checking", &[]), InfoTone::Neutral),
         Some(dm_win::tailscale::ProbeStatus::Connected(addr)) => {
@@ -1066,14 +1177,23 @@ fn ensure_target(state: &mut State, pixel_w: u32, pixel_h: u32) -> Option<ID2D1H
     state.target.clone()
 }
 
+struct EditRects {
+    name: Option<Rect>,
+    port: Option<Rect>,
+    bind: Option<Rect>,
+    cidrs: Option<Rect>,
+}
+
 /// Computes the edit child bounds (if visible inside the content pane) and paints the frame in one pass.
-fn paint(state: &mut State) -> (Option<Rect>, Option<Rect>) {
+fn paint(state: &mut State) -> EditRects {
     let mut client = RECT::default();
     unsafe {
         let _ = GetClientRect(state.hwnd, &mut client);
     }
     let (pixel_w, pixel_h) = (client.right.max(1) as u32, client.bottom.max(1) as u32);
-    let Some(target) = ensure_target(state, pixel_w, pixel_h) else { return (None, None) };
+    let Some(target) = ensure_target(state, pixel_w, pixel_h) else {
+        return EditRects { name: None, port: None, bind: None, cidrs: None };
+    };
     let (width, height) = (pixel_w as f32 / state.scale, pixel_h as f32 / state.scale);
     let palette = appearance_palette(state.dark, state.contrast);
 
@@ -1092,10 +1212,13 @@ fn paint(state: &mut State) -> (Option<Rect>, Option<Rect>) {
     let focused_hwnd = unsafe { GetFocus() };
     let name_focused = focused_hwnd == state.name_edit;
     let port_focused = focused_hwnd == state.port_edit;
+    let bind_focused = focused_hwnd == state.bind_edit;
+    let cidrs_focused = focused_hwnd == state.cidrs_edit;
 
     // Snapshot form fields for borrowing clarity.
     let has_startup = state.server.arguments.instance.is_none();
     let port_overridden = state.server.arguments.port.is_some();
+    let bind_overridden = state.server.arguments.bind.is_some();
     let hevc_reason = state.server.encoding_capabilities.hevc_unavailable.clone();
     let startup_enabled = state.startup_enabled;
     let startup_available = state.startup_available;
@@ -1109,6 +1232,8 @@ fn paint(state: &mut State) -> (Option<Rect>, Option<Rect>) {
     let forwards_notifications = state.forwards_notifications;
     let codec = state.codec;
     let max_frame_rate = state.max_frame_rate;
+    let network_mode = state.network_access_mode;
+    let allow_tailscale_alongside = state.allow_tailscale_alongside;
     let status_text = state.status_text.clone();
     let network_note = state.network_note_text.clone();
     let capture_supported = state.capture_supported;
@@ -1127,6 +1252,8 @@ fn paint(state: &mut State) -> (Option<Rect>, Option<Rect>) {
 
     let mut name_edit_rect: Option<Rect> = None;
     let mut port_edit_rect: Option<Rect> = None;
+    let mut bind_edit_rect: Option<Rect> = None;
+    let mut cidrs_edit_rect: Option<Rect> = None;
     let content_height;
 
     {
@@ -1344,21 +1471,69 @@ fn paint(state: &mut State) -> (Option<Rect>, Option<Rect>) {
                 }
             }
             3 => {
-                // Network: Card 1 (Port + Status)
+                // Network: Card 1 (Network Mode, optional Also Allow Tailscale, Bind Address, Allowed CIDRs, Port, Status)
                 let row_h = 48.0;
-                let card1_h = row_h * 2.0;
+                let show_alongside = network_mode == NetworkAccessMode::EasyTier;
+                let rows = if show_alongside { 6.0 } else { 5.0 };
+                let card1_h = row_h * rows;
                 ctx.section_card(Rect::new(left, y, CONTENT_WIDTH, card1_h));
-                ctx.c.text(&text("settings.port", &[]), Rect::new(inner_x, y, 160.0, row_h), &ctx.c.formats.body_vcenter, ctx.c.palette.text);
-                let pill = Rect::new(inner_x + inner_w - 150.0, y + (row_h - CONTROL_HEIGHT) / 2.0, 150.0, CONTROL_HEIGHT);
+                let mut ry = y;
+
+                // Row 1: Network Mode dropdown
+                let combo_w = 210.0;
+                let combo_x = inner_x + inner_w - combo_w;
+                ctx.c.text(&text("settings.network_mode", &[]), Rect::new(inner_x, ry, inner_w - combo_w - 8.0, row_h), &ctx.c.formats.body_vcenter, ctx.c.palette.text);
+                let mode_labels = network_mode_labels();
+                let mode_label = mode_labels.get(network_mode.index()).map(String::as_str).unwrap_or("");
+                ctx.draw_dropdown(Rect::new(combo_x, ry + SECTION_ROW_PAD_Y, combo_w, CONTROL_HEIGHT), mode_label, true, Action::NetworkModeMenu);
+                ry += row_h;
+
+                if show_alongside {
+                    ctx.c.line((inner_x, ry), (inner_x + inner_w, ry), ctx.c.palette.divider, 1.0);
+                    ctx.draw_checkbox(
+                        Rect::new(inner_x, ry + SECTION_ROW_PAD_Y, inner_w, CONTROL_HEIGHT),
+                        &text("settings.allow_tailscale_alongside", &[]),
+                        allow_tailscale_alongside,
+                        true,
+                        Action::ToggleAllowTailscaleAlongside,
+                    );
+                    ry += row_h;
+                }
+
+                // Bind Address
+                ctx.c.line((inner_x, ry), (inner_x + inner_w, ry), ctx.c.palette.divider, 1.0);
+                ctx.c.text(&text("settings.bind_address", &[]), Rect::new(inner_x, ry, 160.0, row_h), &ctx.c.formats.body_vcenter, ctx.c.palette.text);
+                let bind_pill = Rect::new(inner_x + inner_w - 220.0, ry + (row_h - CONTROL_HEIGHT) / 2.0, 220.0, CONTROL_HEIGHT);
+                ctx.draw_edit_pill(bind_pill, bind_focused, !bind_overridden, Action::EditBindAddress);
+                if bind_pill.y >= 4.0 && bind_pill.y + bind_pill.h <= height - 4.0 {
+                    bind_edit_rect = Some(Rect::new(bind_pill.x + 8.0, bind_pill.y + 5.0, (bind_pill.w - 16.0).max(0.0), (bind_pill.h - 10.0).max(0.0)));
+                }
+                ry += row_h;
+
+                // Allowed CIDRs
+                ctx.c.line((inner_x, ry), (inner_x + inner_w, ry), ctx.c.palette.divider, 1.0);
+                ctx.c.text(&text("settings.allowed_cidrs", &[]), Rect::new(inner_x, ry, 160.0, row_h), &ctx.c.formats.body_vcenter, ctx.c.palette.text);
+                let cidrs_pill = Rect::new(inner_x + inner_w - 220.0, ry + (row_h - CONTROL_HEIGHT) / 2.0, 220.0, CONTROL_HEIGHT);
+                ctx.draw_edit_pill(cidrs_pill, cidrs_focused, true, Action::EditAllowedCidrs);
+                if cidrs_pill.y >= 4.0 && cidrs_pill.y + cidrs_pill.h <= height - 4.0 {
+                    cidrs_edit_rect = Some(Rect::new(cidrs_pill.x + 8.0, cidrs_pill.y + 5.0, (cidrs_pill.w - 16.0).max(0.0), (cidrs_pill.h - 10.0).max(0.0)));
+                }
+                ry += row_h;
+
+                // Port
+                ctx.c.line((inner_x, ry), (inner_x + inner_w, ry), ctx.c.palette.divider, 1.0);
+                ctx.c.text(&text("settings.port", &[]), Rect::new(inner_x, ry, 160.0, row_h), &ctx.c.formats.body_vcenter, ctx.c.palette.text);
+                let pill = Rect::new(inner_x + inner_w - 150.0, ry + (row_h - CONTROL_HEIGHT) / 2.0, 150.0, CONTROL_HEIGHT);
                 ctx.draw_edit_pill(pill, port_focused, !port_overridden, Action::EditPort);
                 if pill.y >= 4.0 && pill.y + pill.h <= height - 4.0 {
                     port_edit_rect = Some(Rect::new(pill.x + 8.0, pill.y + 5.0, (pill.w - 16.0).max(0.0), (pill.h - 10.0).max(0.0)));
                 }
+                ry += row_h;
 
-                let r2 = y + row_h;
-                ctx.c.line((inner_x, r2), (inner_x + inner_w, r2), ctx.c.palette.divider, 1.0);
-                ctx.c.text(&text("settings.status", &[]), Rect::new(inner_x, r2, 120.0, row_h), &ctx.c.formats.body_vcenter, ctx.c.palette.text);
-                ctx.c.text(&status_text, Rect::new(inner_x + 124.0, r2, inner_w - 124.0, row_h), &ctx.c.formats.body_right_vcenter, ctx.c.palette.secondary);
+                // Status
+                ctx.c.line((inner_x, ry), (inner_x + inner_w, ry), ctx.c.palette.divider, 1.0);
+                ctx.c.text(&text("settings.status", &[]), Rect::new(inner_x, ry, 120.0, row_h), &ctx.c.formats.body_vcenter, ctx.c.palette.text);
+                ctx.c.text(&status_text, Rect::new(inner_x + 124.0, ry, inner_w - 124.0, row_h), &ctx.c.formats.body_right_vcenter, ctx.c.palette.secondary);
                 y += card1_h + 6.0;
 
                 let nh = measure_wrapped_height(ctx.c.write, &ctx.c.formats.note, &network_note, CONTENT_WIDTH - 8.0);
@@ -1600,7 +1775,21 @@ fn paint(state: &mut State) -> (Option<Rect>, Option<Rect>) {
         invalidate(state.hwnd);
     }
 
-    (name_edit_rect, port_edit_rect)
+    EditRects {
+        name: name_edit_rect,
+        port: port_edit_rect,
+        bind: bind_edit_rect,
+        cidrs: cidrs_edit_rect,
+    }
+}
+
+fn network_mode_labels() -> Vec<String> {
+    vec![
+        text("settings.network_mode_easytier", &[]),
+        text("settings.network_mode_tailscale", &[]),
+        text("settings.network_mode_lan", &[]),
+        text("settings.network_mode_custom", &[]),
+    ]
 }
 
 fn paint_sidebar(ctx: &mut PaintCtx, active_page: usize, height: f32) {
@@ -1632,8 +1821,8 @@ fn paint_sidebar(ctx: &mut PaintCtx, active_page: usize, height: f32) {
     }
 }
 
-/// Positions or hides the two native `EDIT` children without borrowing `WINDOW` across `MoveWindow`/`ShowWindow`.
-fn sync_edit_children(name_rect: Option<Rect>, port_rect: Option<Rect>) {
+/// Positions or hides the native `EDIT` children without borrowing `WINDOW` across `MoveWindow`/`ShowWindow`.
+fn sync_edit_children(rects: EditRects) {
     let info = WINDOW.with(|slot| {
         let mut slot = slot.borrow_mut();
         let state = slot.as_mut()?;
@@ -1647,16 +1836,30 @@ fn sync_edit_children(name_rect: Option<Rect>, port_rect: Option<Rect>) {
                 )
             })
         };
-        let nb = to_px(name_rect);
-        let pb = to_px(port_rect);
+        let nb = to_px(rects.name);
+        let pb = to_px(rects.port);
+        let bb = to_px(rects.bind);
+        let cb = to_px(rects.cidrs);
         let name_moved = state.name_edit_bounds != nb;
         let port_moved = state.port_edit_bounds != pb;
+        let bind_moved = state.bind_edit_bounds != bb;
+        let cidrs_moved = state.cidrs_edit_bounds != cb;
         state.name_edit_bounds = nb;
         state.port_edit_bounds = pb;
-        Some((state.hwnd, state.name_edit, nb, name_moved, state.port_edit, pb, port_moved))
+        state.bind_edit_bounds = bb;
+        state.cidrs_edit_bounds = cb;
+        Some((
+            state.hwnd,
+            [
+                (state.name_edit, nb, name_moved),
+                (state.port_edit, pb, port_moved),
+                (state.bind_edit, bb, bind_moved),
+                (state.cidrs_edit, cb, cidrs_moved),
+            ],
+        ))
     });
-    let Some((hwnd, name_edit, nb, name_moved, port_edit, pb, port_moved)) = info else { return };
-    for (edit, bounds, moved) in [(name_edit, nb, name_moved), (port_edit, pb, port_moved)] {
+    let Some((hwnd, controls)) = info else { return };
+    for (edit, bounds, moved) in controls {
         unsafe {
             if let Some((x, y, w, h)) = bounds {
                 if moved {
@@ -1688,6 +1891,8 @@ fn save_current() -> bool {
             state.server.clone(),
             state.name_edit,
             state.port_edit,
+            state.bind_edit,
+            state.cidrs_edit,
             state.max_frame_rate,
             state.codec,
             state.command_key,
@@ -1696,6 +1901,10 @@ fn save_current() -> bool {
             state.forwards_notifications,
             state.keeps_screen_unlocked,
             state.file_save_folder.clone(),
+            state.network_access_mode,
+            state.allow_tailscale_alongside,
+            state.easytier_rpc_portal.clone(),
+            state.easytier_cli_path.clone(),
         ))
     });
     let Some((
@@ -1703,6 +1912,8 @@ fn save_current() -> bool {
         server,
         name_edit,
         port_edit,
+        bind_edit,
+        cidrs_edit,
         frame_rate,
         codec,
         command_key,
@@ -1711,6 +1922,10 @@ fn save_current() -> bool {
         forwards_notifications,
         keeps_screen_unlocked,
         save_folder,
+        network_access_mode,
+        allow_tailscale_alongside,
+        easytier_rpc_portal,
+        easytier_cli_path,
     )) = snapshot
     else {
         return true;
@@ -1719,7 +1934,7 @@ fn save_current() -> bool {
     let form = SettingsForm {
         name: window_text(name_edit),
         port: if server.arguments.port.is_some() {
-            server.settings.read().unwrap().port.to_string()
+            server.settings.read().unwrap().effective_port().to_string()
         } else {
             window_text(port_edit)
         },
@@ -1731,6 +1946,16 @@ fn save_current() -> bool {
         forwards_notifications,
         keeps_screen_unlocked,
         save_folder,
+        network_access_mode,
+        allowed_cidrs: window_text(cidrs_edit),
+        allow_tailscale_alongside,
+        bind_address: if server.arguments.bind.is_some() {
+            server.settings.read().unwrap().bind_address.clone().unwrap_or_default()
+        } else {
+            window_text(bind_edit)
+        },
+        easytier_rpc_portal,
+        easytier_cli_path,
     };
 
     let result = {
@@ -1742,6 +1967,8 @@ fn save_current() -> bool {
                 InvalidField::Port => ("settings.invalid_port", String::new(), Some(port_edit)),
                 InvalidField::FrameRate => ("settings.invalid_frame_rate", String::new(), None),
                 InvalidField::Name => ("settings.invalid_name", String::new(), Some(name_edit)),
+                InvalidField::BindAddress => ("settings.invalid_bind_address", String::new(), Some(bind_edit)),
+                InvalidField::AllowedCidrs => ("settings.invalid_allowed_cidrs", String::new(), Some(cidrs_edit)),
             }),
         }
     };
@@ -1877,6 +2104,66 @@ fn act(action: Action, anchor: Option<Rect>) {
                 unsafe {
                     let _ = SetFocus(Some(edit));
                 }
+            }
+        }
+        Action::EditBindAddress => {
+            if let Some(edit) = WINDOW.with(|slot| slot.borrow().as_ref().map(|s| s.bind_edit)) {
+                unsafe {
+                    let _ = SetFocus(Some(edit));
+                }
+            }
+        }
+        Action::EditAllowedCidrs => {
+            if let Some(edit) = WINDOW.with(|slot| slot.borrow().as_ref().map(|s| s.cidrs_edit)) {
+                unsafe {
+                    let _ = SetFocus(Some(edit));
+                }
+            }
+        }
+        Action::NetworkModeMenu => {
+            let snap = WINDOW.with(|slot| {
+                let slot = slot.borrow();
+                let s = slot.as_ref()?;
+                let rect = anchor.or_else(|| s.focus_items.iter().find(|(_, a)| *a == action).map(|(r, _)| *r))?;
+                Some((s.hwnd, s.scale, rect, s.network_access_mode.index()))
+            });
+            if let Some((hwnd, scale, rect, current)) = snap {
+                let items = network_mode_labels();
+                if let Some(picked) = show_dropdown_menu(hwnd, scale, rect, &items, current, action) {
+                    let prev = NetworkAccessMode::from_index(current);
+                    WINDOW.with(|slot| {
+                        if let Some(s) = slot.borrow_mut().as_mut() {
+                            s.network_access_mode = NetworkAccessMode::from_index(picked);
+                        }
+                    });
+                    if !save_current() {
+                        WINDOW.with(|slot| {
+                            if let Some(s) = slot.borrow_mut().as_mut() {
+                                s.network_access_mode = prev;
+                            }
+                        });
+                    }
+                    invalidate(hwnd);
+                }
+            }
+        }
+        Action::ToggleAllowTailscaleAlongside => {
+            let prev = WINDOW.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                let s = slot.as_mut()?;
+                let prev = s.allow_tailscale_alongside;
+                s.allow_tailscale_alongside = !prev;
+                Some((s.hwnd, prev))
+            });
+            if let Some((hwnd, prev)) = prev {
+                if !save_current() {
+                    WINDOW.with(|slot| {
+                        if let Some(s) = slot.borrow_mut().as_mut() {
+                            s.allow_tailscale_alongside = prev;
+                        }
+                    });
+                }
+                invalidate(hwnd);
             }
         }
         Action::ToggleStartup => {
@@ -2319,6 +2606,8 @@ fn move_focus_tab(hwnd: HWND, shift: bool) {
         let target_hwnd = match action {
             Action::EditName => state.name_edit,
             Action::EditPort => state.port_edit,
+            Action::EditBindAddress => state.bind_edit,
+            Action::EditAllowedCidrs => state.cidrs_edit,
             _ => state.hwnd,
         };
         Some((rect, action, target_hwnd))
@@ -2541,6 +2830,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wp: WPARAM, lp: 
                     if let Some(s) = slot.borrow_mut().as_mut() {
                         s.vigem_installed = Some(result.vigem_installed);
                         s.tailscale_status = Some(result.tailscale);
+                        s.easytier_status = Some(result.easytier);
                         s.probe_in_flight = false;
                     }
                 });
@@ -2573,8 +2863,8 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wp: WPARAM, lp: 
             unsafe { BeginPaint(window, &mut ps) };
             let edits = WINDOW.with(|slot| slot.borrow_mut().as_mut().map(paint));
             let _ = unsafe { EndPaint(window, &ps) };
-            if let Some((nr, pr)) = edits {
-                sync_edit_children(nr, pr);
+            if let Some(rects) = edits {
+                sync_edit_children(rects);
             }
             LRESULT(0)
         }
@@ -2618,10 +2908,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wp: WPARAM, lp: 
         WM_COMMAND => {
             let id = wp.0 & 0xFFFF;
             let code = ((wp.0 >> 16) & 0xFFFF) as u32;
-            if (id == ID_NAME_EDIT || id == ID_PORT_EDIT) && code == EN_KILLFOCUS {
+            let is_edit = matches!(id, ID_NAME_EDIT | ID_PORT_EDIT | ID_BIND_EDIT | ID_CIDRS_EDIT);
+            if is_edit && code == EN_KILLFOCUS {
                 save_current();
                 invalidate(window);
-            } else if (id == ID_NAME_EDIT || id == ID_PORT_EDIT) && code == EN_SETFOCUS {
+            } else if is_edit && code == EN_SETFOCUS {
                 invalidate(window);
             }
             LRESULT(0)

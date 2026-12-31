@@ -1402,7 +1402,11 @@ fn paint_peer_detail(p: &mut Painter, peer: Option<&Peer>, host: &str, width: f3
     let top = (cy - 130.0).max(24.0);
     p.glyph_monitor(Rect::new(cx - 22.0, top, 44.0, 44.0), p.palette.secondary);
     p.text(peer.map_or(host, |peer| &peer.name), Rect::new(area.x, top + 60.0, area.w, 28.0), &p.formats.heading_centered, p.palette.text);
-    p.text(host, Rect::new(area.x, top + 94.0, area.w, 20.0), &p.formats.small_centered, p.palette.secondary);
+    let subtitle = match peer {
+        Some(peer) => format!("{}  ·  {}", host, main_view::peer_subtitle(peer)),
+        None => host.to_string(),
+    };
+    p.text(&subtitle, Rect::new(area.x, top + 94.0, area.w, 20.0), &p.formats.small_centered, p.palette.secondary);
     let available = peer.is_some_and(|peer| peer.state == ServerState::Available);
     let text = if available { main_view::PEER_AVAILABLE_HINT } else { main_view::PEER_UNAVAILABLE_HINT };
     p.text(say(p.language, text), Rect::new(area.x, top + 126.0, area.w, 66.0), &p.formats.wrap_centered, p.palette.secondary);
@@ -3577,8 +3581,16 @@ mod tests {
         let _com = Com;
         try_create(Language::English, false, false).unwrap();
         let window = UI.with(|slot| NativeWindow(slot.borrow().as_ref().unwrap().hwnd));
-        let peer = |host: &str| Peer { host: host.into(), name: host.into(), addresses: Vec::new(),
-            platform: ServerPlatform::Windows, state: ServerState::Available };
+        let peer = |host: &str| Peer {
+            host: host.into(),
+            name: host.into(),
+            addresses: Vec::new(),
+            platform: ServerPlatform::Windows,
+            state: ServerState::Available,
+            source: dm_client_core::peer_discovery::NetworkSource::Tailscale,
+            latency_ms: None,
+            connection_kind: None,
+        };
         let mut snapshot = Snapshot { peers: vec![peer("saved.test"), peer("new.test")], ..Default::default() };
         crate::peer_discovery::set_snapshot(snapshot.clone());
         let mut server = view();

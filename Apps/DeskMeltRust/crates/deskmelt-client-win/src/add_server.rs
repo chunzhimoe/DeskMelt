@@ -41,17 +41,22 @@ const ID_CODE: i32 = 103;
 const ID_PEER: i32 = 104;
 const ID_BOXES: i32 = 105;
 const ID_CODE_KIND: i32 = 106;
+const ID_NAME: i32 = 107;
+const ID_NOTES: i32 = 108;
+const ID_NETWORK_MODE: i32 = 109;
 const ID_OK: i32 = 1;
 const ID_CANCEL: i32 = 2;
 const EN_CHANGE: usize = 0x0300;
 const EM_SETCUEBANNER: u32 = 0x1501;
 
+const NETWORK_MODE_IDS: [&str; 4] = ["easytier", "tailscale", "lan", "custom"];
+
 /// The window's size in DIPs (the Mac client's sheet is 460 wide).
-const CLIENT_SIZE: (i32, i32) = (460, 420);
-/// How much taller the window is while the tailnet choices are shown.
+const CLIENT_SIZE: (i32, i32) = (460, 540);
+/// How much taller the window is while the discovered peer choices are shown.
 const PEERS_HEIGHT: i32 = 68;
-/// Where Cancel and Connect are while the tailnet choices are hidden.
-const BUTTONS_TOP: i32 = 372;
+/// Where Cancel and Connect are while the discovered peer choices are hidden.
+const BUTTONS_TOP: i32 = 492;
 const MARGIN: i32 = 24;
 const FIELD_WIDTH: i32 = CLIENT_SIZE.0 - 2 * MARGIN;
 /// The server icon of the header: where it is and how big (it is drawn by the window itself).
@@ -61,6 +66,9 @@ struct Form {
     hwnd: HWND,
     host: HWND,
     port: HWND,
+    name: HWND,
+    notes: HWND,
+    network_mode: HWND,
     code: HWND,
     /// The six boxes; `code` is the pairing code's field, shown instead while `uses_pairing_code`.
     boxes: HWND,
@@ -84,7 +92,7 @@ struct Form {
     background: HBRUSH,
     field: HBRUSH,
     /// The grey texts (what to do, the hint about a pairing link).
-    notes: Vec<HWND>,
+    notes_labels: Vec<HWND>,
 }
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -237,31 +245,63 @@ fn create(is_visible: bool, at: Option<(i32, i32)>) -> windows::core::Result<()>
     let edit = WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
     let static_class = w!("STATIC");
     let text_left = ICON.0 + ICON.2 + 14;
-    let mut notes = Vec::new();
+    let mut notes_labels = Vec::new();
 
     // The header: the icon is painted by the window; the title and what to do are beside it.
     child(hwnd, static_class, say(main_view::ADD_SERVER), label, 0, (text_left, 20, CLIENT_SIZE.0 - text_left - MARGIN, 22), scale, heading_font, false);
-    notes.push(child(hwnd, static_class, say(main_view::ADD_SERVER_HINT), label, 0, (text_left, 44, CLIENT_SIZE.0 - text_left - MARGIN, 40), scale, font, false));
+    notes_labels.push(child(hwnd, static_class, say(main_view::ADD_SERVER_HINT), label, 0, (text_left, 44, CLIENT_SIZE.0 - text_left - MARGIN, 40), scale, font, false));
 
     child(hwnd, static_class, say(main_view::HOST), label, 0, (MARGIN, 100, FIELD_WIDTH, 20), scale, font, false);
     let host = child(hwnd, w!("EDIT"), "", edit, ID_HOST, (MARGIN, 122, FIELD_WIDTH, 26), scale, font, true);
     child(hwnd, static_class, say(main_view::PORT), label, 0, (MARGIN, 158, 120, 20), scale, font, false);
     let port = child(hwnd, w!("EDIT"), &DEFAULT_PORT.to_string(), edit, ID_PORT, (MARGIN, 180, 120, 26), scale, font, true);
-    let code_label = child(hwnd, static_class, say(main_view::CODE), label, 0, (MARGIN, 216, 120, 20), scale, font, false);
+    let mode_left = MARGIN + 136;
+    let mode_width = FIELD_WIDTH - 136;
+    child(hwnd, static_class, say(main_view::NETWORK_MODE), label, 0, (mode_left, 158, mode_width, 20), scale, font, false);
+    let network_mode = child(
+        hwnd,
+        w!("COMBOBOX"),
+        "",
+        WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
+        ID_NETWORK_MODE,
+        (mode_left, 180, mode_width, 160),
+        scale,
+        font,
+        false,
+    );
+    for mode_label in [
+        say(main_view::MODE_EASYTIER),
+        say(main_view::MODE_TAILSCALE),
+        say(main_view::MODE_LAN),
+        say(main_view::MODE_CUSTOM),
+    ] {
+        let entry = HSTRING::from(mode_label);
+        unsafe { SendMessageW(network_mode, CB_ADDSTRING, None, Some(LPARAM(entry.as_ptr() as isize))) };
+    }
+    unsafe { SendMessageW(network_mode, CB_SETCURSEL, Some(WPARAM(0)), None) };
+
+    child(hwnd, static_class, say(main_view::SERVER_NAME), label, 0, (MARGIN, 216, FIELD_WIDTH, 20), scale, font, false);
+    let name = child(hwnd, w!("EDIT"), "", edit, ID_NAME, (MARGIN, 238, FIELD_WIDTH, 26), scale, font, true);
+    child(hwnd, static_class, say(main_view::SERVER_NOTES), label, 0, (MARGIN, 274, FIELD_WIDTH, 20), scale, font, false);
+    let notes = child(hwnd, w!("EDIT"), "", edit, ID_NOTES, (MARGIN, 296, FIELD_WIDTH, 26), scale, font, true);
+
+    let code_label = child(hwnd, static_class, say(main_view::CODE), label, 0, (MARGIN, 336, 120, 20), scale, font, false);
     // SS_RIGHT: said beside the label while a saved code would be used.
-    let saved_note = child(hwnd, static_class, say(main_view::SAVED_CODE_NOTE), WINDOW_STYLE(0x2), 0, (MARGIN + 120, 216, FIELD_WIDTH - 120, 20), scale, font, false);
-    notes.push(saved_note);
-    let boxes = crate::code_boxes::create(hwnd, ID_BOXES, (MARGIN, 238, crate::code_boxes::WIDTH, 44), scale, digits_font, dark);
-    let code = child(hwnd, w!("EDIT"), "", edit, ID_CODE, (MARGIN, 238, FIELD_WIDTH, 26), scale, mono_font, true);
-    let code_kind = child(hwnd, w!("BUTTON"), say(main_view::USE_PAIRING_CODE), WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), ID_CODE_KIND, (MARGIN, 290, 300, 28), scale, font, false);
-    notes.push(child(hwnd, static_class, say(main_view::PAIRING_LINK_HINT), label, 0, (MARGIN, 326, FIELD_WIDTH, 40), scale, font, false));
-    let peer_label = child(hwnd, static_class, say(main_view::ON_TAILNET), label, 0, (MARGIN, 374, FIELD_WIDTH, 20), scale, font, false);
+    let saved_note = child(hwnd, static_class, say(main_view::SAVED_CODE_NOTE), WINDOW_STYLE(0x2), 0, (MARGIN + 120, 336, FIELD_WIDTH - 120, 20), scale, font, false);
+    notes_labels.push(saved_note);
+    let boxes = crate::code_boxes::create(hwnd, ID_BOXES, (MARGIN, 358, crate::code_boxes::WIDTH, 44), scale, digits_font, dark);
+    let code = child(hwnd, w!("EDIT"), "", edit, ID_CODE, (MARGIN, 358, FIELD_WIDTH, 26), scale, mono_font, true);
+    let code_kind = child(hwnd, w!("BUTTON"), say(main_view::USE_PAIRING_CODE), WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), ID_CODE_KIND, (MARGIN, 410, 300, 28), scale, font, false);
+    notes_labels.push(child(hwnd, static_class, say(main_view::PAIRING_LINK_HINT), label, 0, (MARGIN, 446, FIELD_WIDTH, 40), scale, font, false));
+    let peer_label = child(hwnd, static_class, say(main_view::ON_TAILNET), label, 0, (MARGIN, 494, FIELD_WIDTH, 20), scale, font, false);
     let peer_choice = child(hwnd, w!("COMBOBOX"), "", WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
-        ID_PEER, (MARGIN, 396, FIELD_WIDTH, 220), scale, font, false);
+        ID_PEER, (MARGIN, 516, FIELD_WIDTH, 220), scale, font, false);
     unsafe { let _ = ShowWindow(peer_label, SW_HIDE); let _ = ShowWindow(peer_choice, SW_HIDE); let _ = ShowWindow(code, SW_HIDE); let _ = ShowWindow(saved_note, SW_HIDE); }
     let cancel = child(hwnd, w!("BUTTON"), say(main_view::CANCEL), WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), ID_CANCEL, (CLIENT_SIZE.0 - MARGIN - 92 - 8 - 92, BUTTONS_TOP, 92, 32), scale, font, false);
     let connect = child(hwnd, w!("BUTTON"), say(main_view::CONNECT), WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), ID_OK, (CLIENT_SIZE.0 - MARGIN - 92, BUTTONS_TOP, 92, 32), scale, font, false);
     set_cue(host, say(main_view::HOST_PROMPT));
+    set_cue(name, say(main_view::SERVER_NAME_PROMPT));
+    set_cue(notes, say(main_view::SERVER_NOTES_PROMPT));
     set_cue(code, say(main_view::CODE_PROMPT));
 
     // The client area is `CLIENT_SIZE` DIPs; the frame is added to it.
@@ -282,9 +322,10 @@ fn create(is_visible: bool, at: Option<(i32, i32)>) -> windows::core::Result<()>
         // The title bar, and the dark variants of the common controls (as the server's settings window does).
         unsafe {
             dm_win::theme::set_dark_title_bar(hwnd, true);
-            for control in [host, port, code, peer_choice] {
+            for control in [host, port, name, notes, code, network_mode, peer_choice] {
                 let _ = SetWindowTheme(control, w!("DarkMode_CFD"), PCWSTR::null());
             }
+            crate::dark_combo::apply(network_mode);
             crate::dark_combo::apply(peer_choice);
             for id in [ID_OK, ID_CANCEL, ID_CODE_KIND] {
                 if let Ok(button) = GetDlgItem(Some(hwnd), id) {
@@ -294,9 +335,9 @@ fn create(is_visible: bool, at: Option<(i32, i32)>) -> windows::core::Result<()>
         }
     }
     FORM.with(|slot| {
-        *slot.borrow_mut() = Some(Form { hwnd, host, port, code, boxes, code_label, code_kind, saved_note, uses_pairing_code: false,
+        *slot.borrow_mut() = Some(Form { hwnd, host, port, name, notes, network_mode, code, boxes, code_label, code_kind, saved_note, uses_pairing_code: false,
             connect, cancel, peer_label, peer_choice, peer_choices: Vec::new(), updating_peers: false, peers_shown: false,
-            font, heading_font, mono_font, digits_font, scale, dark, background, field, notes })
+            font, heading_font, mono_font, digits_font, scale, dark, background, field, notes_labels })
     });
     update_state();
     if is_visible { unsafe {
@@ -330,7 +371,8 @@ pub fn update_peers(snapshot: &Snapshot) {
         let prompt = HSTRING::from(say(main_view::CHOOSE_PEER));
         SendMessageW(combo, CB_ADDSTRING, None, Some(LPARAM(prompt.as_ptr() as isize)));
         for peer in &choices {
-            let title = HSTRING::from(format!("{} — {}", peer.name, peer.host));
+            let meta = main_view::peer_subtitle(peer);
+            let title = HSTRING::from(format!("{} — {} ({meta})", peer.name, peer.host));
             SendMessageW(combo, CB_ADDSTRING, None, Some(LPARAM(title.as_ptr() as isize)));
         }
         SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(selection)), None);
@@ -364,12 +406,22 @@ fn peer_chosen() {
     let data = FORM.with(|slot| {
         let slot = slot.borrow();
         let form = slot.as_ref()?;
-        Some((form.host, form.peer_choices.get(index)?.host.clone()))
+        let peer = form.peer_choices.get(index)?;
+        Some((form.host, form.name, form.network_mode, peer.host.clone(), peer.name.clone(), peer.source))
     });
-    if let Some((field, host)) = data
+    if let Some((field, name_field, mode_combo, host, name, source)) = data
         && crate::peer_discovery::snapshot().peers.iter().any(|peer| peer.host == host && peer.state == ServerState::Available)
     {
         set_text(field, &host);
+        if text_of(name_field).is_empty() && name != host {
+            set_text(name_field, &name);
+        }
+        let mode_index = match source {
+            dm_client_core::peer_discovery::NetworkSource::EasyTier => 0,
+            dm_client_core::peer_discovery::NetworkSource::Tailscale => 1,
+            dm_client_core::peer_discovery::NetworkSource::Lan => 2,
+        };
+        unsafe { SendMessageW(mode_combo, CB_SETCURSEL, Some(WPARAM(mode_index)), None) };
     }
 }
 
@@ -480,19 +532,38 @@ fn submit() {
         return;
     }
     let Some(port) = port else { return };
+    let metadata = FORM.with(|slot| {
+        slot.borrow().as_ref().map(|form| {
+            let name = text_of(form.name);
+            let notes = text_of(form.notes);
+            let mode_idx = unsafe { SendMessageW(form.network_mode, CB_GETCURSEL, None, None) }.0;
+            let mode = usize::try_from(mode_idx).ok().and_then(|i| NETWORK_MODE_IDS.get(i).copied());
+            (name, notes, mode)
+        })
+    });
     close();
-    crate::app::add_server(&host, port, &code);
+    if let Some((name, notes, mode)) = metadata {
+        crate::app::add_server_with_metadata(&host, port, &code, Some(&name), Some(&notes), mode);
+    } else {
+        crate::app::add_server(&host, port, &code);
+    }
 }
 
 fn host_changed() {
     let Some(host_window) = FORM.with(|slot| slot.borrow().as_ref().map(|form| form.host)) else { return };
     let text = text_of(host_window);
     if let Some(link) = PairingLink::parse(&text)
-        && let Some((port_window, code_window)) = FORM.with(|slot| slot.borrow().as_ref().map(|form| (form.port, form.code)))
+        && let Some((port_window, code_window, name_window)) =
+            FORM.with(|slot| slot.borrow().as_ref().map(|form| (form.port, form.code, form.name)))
     {
         set_text(host_window, &link.host);
         set_text(port_window, &link.port.to_string());
         set_text(code_window, &link.code);
+        if let Some(name) = link.name.as_deref()
+            && text_of(name_window).is_empty()
+        {
+            set_text(name_window, name);
+        }
         // A pairing link carries the pairing code.
         set_code_kind(true);
     }
@@ -699,10 +770,13 @@ fn paint_brand_bar(hdc: HDC, (left, top, right, bottom): (i32, i32, i32, i32)) {
 /// what was typed. Run from `WM_RECREATE`, never from the notification itself.
 fn recreate(at: Option<(i32, i32)>) {
     use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-    let Some((hwnd, host, port, code, boxes, uses_pairing_code, is_shown)) = FORM.with(|slot| {
-        slot.borrow().as_ref().map(|form| (form.hwnd, form.host, form.port, form.code, form.boxes, form.uses_pairing_code, form.peers_shown))
+    let Some((hwnd, host, port, name, notes, network_mode, code, boxes, uses_pairing_code, is_shown)) = FORM.with(|slot| {
+        slot.borrow().as_ref().map(|form| {
+            (form.hwnd, form.host, form.port, form.name, form.notes, form.network_mode, form.code, form.boxes, form.uses_pairing_code, form.peers_shown)
+        })
     }) else { return };
-    let typed = (text_of_raw(host), text_of_raw(port), text_of_raw(code), text_of_raw(boxes));
+    let typed = (text_of_raw(host), text_of_raw(port), text_of_raw(name), text_of_raw(notes), text_of_raw(code), text_of_raw(boxes));
+    let selected_mode = unsafe { SendMessageW(network_mode, CB_GETCURSEL, None, None) }.0;
     let mut rect = RECT::default();
     let position = at.or_else(|| unsafe { GetWindowRect(hwnd, &mut rect) }.ok().map(|()| (rect.left, rect.top)));
     let _ = is_shown;
@@ -711,11 +785,18 @@ fn recreate(at: Option<(i32, i32)>) {
         dm_win::log!("cannot make the add-server window again: {error}");
         return;
     }
-    if let Some((host, port, code, boxes)) = FORM.with(|slot| slot.borrow().as_ref().map(|form| (form.host, form.port, form.code, form.boxes))) {
+    if let Some((host, port, name, notes, network_mode, code, boxes)) = FORM.with(|slot| {
+        slot.borrow().as_ref().map(|form| (form.host, form.port, form.name, form.notes, form.network_mode, form.code, form.boxes))
+    }) {
         set_text(host, &typed.0);
         set_text(port, &typed.1);
-        set_text(code, &typed.2);
-        set_text(boxes, &typed.3);
+        set_text(name, &typed.2);
+        set_text(notes, &typed.3);
+        set_text(code, &typed.4);
+        set_text(boxes, &typed.5);
+        if let Ok(index) = usize::try_from(selected_mode) {
+            unsafe { SendMessageW(network_mode, CB_SETCURSEL, Some(WPARAM(index)), None) };
+        }
     }
     if uses_pairing_code {
         set_code_kind(true);
@@ -775,7 +856,17 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             // the fields a little lighter than the window. The grey texts are a little less bright.
             let dc = HDC(wparam.0 as *mut _);
             let control = HWND(lparam.0 as *mut _);
-            let colours = FORM.with(|slot| slot.borrow().as_ref().map(|form| (form.dark, form.background, form.field, form.notes.contains(&control), control == form.peer_choice)));
+            let colours = FORM.with(|slot| {
+                slot.borrow().as_ref().map(|form| {
+                    (
+                        form.dark,
+                        form.background,
+                        form.field,
+                        form.notes_labels.contains(&control),
+                        control == form.peer_choice || control == form.network_mode,
+                    )
+                })
+            });
             match colours {
                 Some((true, background, field, is_note, is_choice)) => unsafe {
                     let is_field = message == WM_CTLCOLOREDIT || message == WM_CTLCOLORLISTBOX || is_choice;
@@ -868,8 +959,16 @@ mod tests {
         use windows::Win32::UI::WindowsAndMessaging::CB_GETCOUNT;
         struct Window(HWND);
         impl Drop for Window { fn drop(&mut self) { let _ = unsafe { DestroyWindow(self.0) }; } }
-        let peer = |host: &str| Peer { host: host.into(), name: host.split('.').next().unwrap().into(), addresses: Vec::new(),
-            platform: dm_protocol::ServerPlatform::Windows, state: ServerState::Available };
+        let peer = |host: &str| Peer {
+            host: host.into(),
+            name: host.split('.').next().unwrap().into(),
+            addresses: Vec::new(),
+            platform: dm_protocol::ServerPlatform::Windows,
+            state: ServerState::Available,
+            source: dm_client_core::peer_discovery::NetworkSource::Tailscale,
+            latency_ms: None,
+            connection_kind: None,
+        };
         let mut snapshot = Snapshot { peers: vec![peer("alpha.test"), peer("beta.test")], ..Default::default() };
         crate::peer_discovery::set_snapshot(snapshot.clone());
         create(false, None).unwrap();

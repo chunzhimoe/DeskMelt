@@ -1,11 +1,15 @@
-//! Windows CLI adapter and UI-thread owner for tailnet discovery. The worker never reads APP or touches native UI.
+//! Windows CLI adapter and UI-thread owner for composite multi-provider peer discovery (EasyTier + Tailscale).
+//! The worker never reads APP or touches native UI, and cleanly succeeds when Tailscale is absent as long as
+//! EasyTier is available (and vice versa).
 
 use std::cell::RefCell;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use dm_client_core::peer_discovery::{DiscoveryError, Event, Job, Provider, Snapshot};
+use dm_client_core::peer_discovery::{
+    DiscoveryError, Event, Job, Peer, Provider, Snapshot, combine_provider_results, parse_easytier_peers, parse_status,
+};
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -39,7 +43,7 @@ pub fn refresh() {
     });
     let Some((generation, previous)) = start else { return };
     if let Some(previous) = previous { previous.stop(); }
-    let job = Job::start(generation, run_status, crate::app::post_discovery_event);
+    let job = Job::start_multi(generation, fetch_all_peers, crate::app::post_discovery_event);
     DISCOVERY.with(|slot| {
         let mut controller = slot.borrow_mut();
         match job {
@@ -80,9 +84,27 @@ pub fn stop() {
     if let Some(job) = job { job.stop(); }
 }
 
-/// `tailscale status --json`, bounded in time and size (`dm_win::tailscale`, shared with the server).
-fn run_status(cancelled: &AtomicBool) -> Result<Vec<u8>, DiscoveryError> {
-    dm_win::tailscale::run(&["status", "--json"], STATUS_TIMEOUT, Some(cancelled)).map_err(discovery_error)
+/// Queries EasyTier and Tailscale in parallel and merges their peer lists cleanly.
+fn fetch_all_peers(cancelled: &AtomicBool) -> Result<Vec<Peer>, DiscoveryError> {
+    std::thread::scope(|scope| {
+        let easytier = scope.spawn(|| run_easytier_peers(cancelled));
+        let tailscale = scope.spawn(|| run_tailscale_peers(cancelled));
+        let et_result = easytier.join().unwrap_or(Err(DiscoveryError::NotRunning));
+        let ts_result = tailscale.join().unwrap_or(Err(DiscoveryError::NotRunning));
+        combine_provider_results(vec![et_result, ts_result])
+    })
+}
+
+fn run_easytier_peers(cancelled: &AtomicBool) -> Result<Vec<Peer>, DiscoveryError> {
+    let bytes = dm_win::easytier::run_json("peer", None, None, STATUS_TIMEOUT, Some(cancelled))
+        .map_err(easytier_discovery_error)?;
+    parse_easytier_peers(&bytes)
+}
+
+fn run_tailscale_peers(cancelled: &AtomicBool) -> Result<Vec<Peer>, DiscoveryError> {
+    let bytes = dm_win::tailscale::run(&["status", "--json"], STATUS_TIMEOUT, Some(cancelled))
+        .map_err(discovery_error)?;
+    parse_status(&bytes)
 }
 
 fn discovery_error(error: dm_win::tailscale::RunError) -> DiscoveryError {
@@ -92,6 +114,16 @@ fn discovery_error(error: dm_win::tailscale::RunError) -> DiscoveryError {
         RunError::TimedOut => DiscoveryError::TimedOut,
         RunError::Oversized => DiscoveryError::UnexpectedOutput,
         RunError::Failed(_) | RunError::Cancelled => DiscoveryError::NotRunning,
+    }
+}
+
+fn easytier_discovery_error(error: dm_win::easytier::RunError) -> DiscoveryError {
+    use dm_win::easytier::RunError;
+    match error {
+        RunError::NotInstalled => DiscoveryError::NotInstalled,
+        RunError::TimedOut => DiscoveryError::TimedOut,
+        RunError::Oversized => DiscoveryError::UnexpectedOutput,
+        RunError::NotRunning | RunError::Failed(_) | RunError::Cancelled => DiscoveryError::NotRunning,
     }
 }
 

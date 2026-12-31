@@ -1,0 +1,262 @@
+{
+ "about": "Parsing `easytier-cli -o json peer` and `easytier-cli -o json node` (P-easytier-status): handles single-instance JSON and v2.7+ multi-instance array wrappers, normalizes ipv4 with/without /prefix and cidr fallback, parses string metrics ('-' -> null), and filters out Local, empty IP, and PublicServer_* relays. Read by Packages/DeskMeltKit/Tests/DMTransportTests/EasyTierStatusFixtureTests.swift and dm-core.",
+ "peers": [
+  {
+   "name": "v2.7 single instance with local, p2p, relay, public relay server and empty IP",
+   "json": [
+    {
+     "cidr": "10.126.126.1/24",
+     "ipv4": "10.126.126.1",
+     "hostname": "my-mac",
+     "cost": "Local",
+     "lat_ms": "-",
+     "loss_rate": "-",
+     "rx_bytes": "-",
+     "tx_bytes": "-",
+     "tunnel_proto": "-",
+     "nat_type": "PortRestricted",
+     "id": "2258486380",
+     "version": "2.7.2"
+    },
+    {
+     "cidr": "10.126.126.2/24",
+     "ipv4": "10.126.126.2",
+     "hostname": "win-desktop",
+     "cost": "p2p",
+     "lat_ms": "12.34",
+     "loss_rate": "0.0%",
+     "rx_bytes": "4.12 kB",
+     "tx_bytes": "4.57 kB",
+     "tunnel_proto": "udp,tcp",
+     "nat_type": "Restricted",
+     "id": "456798304",
+     "version": "2.7.2"
+    },
+    {
+     "cidr": "10.126.126.3/24",
+     "ipv4": "10.126.126.3",
+     "hostname": "office-pc",
+     "cost": "relay(1)",
+     "lat_ms": "48.5",
+     "loss_rate": "1.2%",
+     "rx_bytes": "120 B",
+     "tx_bytes": "240 B",
+     "tunnel_proto": "tcp",
+     "nat_type": "Symmetric",
+     "id": "99887766",
+     "version": "2.7.2"
+    },
+    {
+     "cidr": "",
+     "ipv4": "",
+     "hostname": "PublicServer_tcp://public.easytier.top:11010",
+     "cost": "p2p",
+     "lat_ms": "22.1",
+     "loss_rate": "0.0%",
+     "rx_bytes": "10 kB",
+     "tx_bytes": "10 kB",
+     "tunnel_proto": "tcp",
+     "nat_type": "OpenInternet",
+     "id": "1111",
+     "version": "2.7.2"
+    },
+    {
+     "cidr": "",
+     "ipv4": "",
+     "hostname": "no-tun-node",
+     "cost": "p2p",
+     "lat_ms": "5.0",
+     "loss_rate": "0.0%",
+     "rx_bytes": "-",
+     "tx_bytes": "-",
+     "tunnel_proto": "udp",
+     "nat_type": "FullCone",
+     "id": "2222",
+     "version": "2.7.2"
+    }
+   ],
+   "localIpv4": "10.126.126.1",
+   "localCidr": "10.126.126.1/24",
+   "peers": [
+    {
+     "ipv4": "10.126.126.2",
+     "cidr": "10.126.126.2/24",
+     "hostname": "win-desktop",
+     "cost": "p2p",
+     "latencyMs": 12.34,
+     "lossRate": 0.0,
+     "tunnelProto": "udp,tcp",
+     "natType": "Restricted",
+     "version": "2.7.2"
+    },
+    {
+     "ipv4": "10.126.126.3",
+     "cidr": "10.126.126.3/24",
+     "hostname": "office-pc",
+     "cost": "relay(1)",
+     "latencyMs": 48.5,
+     "lossRate": 1.2,
+     "tunnelProto": "tcp",
+     "natType": "Symmetric",
+     "version": "2.7.2"
+    }
+   ]
+  },
+  {
+   "name": "v2.3-v2.6 format where ipv4 includes /prefix and cidr field is absent",
+   "json": [
+    {
+     "ipv4": "10.144.144.1/24",
+     "hostname": "mac-studio",
+     "cost": "Local",
+     "lat_ms": "-",
+     "loss_rate": "-",
+     "tunnel_proto": "-",
+     "nat_type": "PortRestricted",
+     "id": "1001",
+     "version": "2.5.0"
+    },
+    {
+     "ipv4": "10.144.144.2/24",
+     "hostname": "gaming-pc",
+     "cost": "p2p",
+     "lat_ms": "3.2",
+     "loss_rate": "-",
+     "tunnel_proto": "udp",
+     "nat_type": "FullCone",
+     "id": "1002",
+     "version": "2.5.0"
+    }
+   ],
+   "localIpv4": "10.144.144.1",
+   "localCidr": "10.144.144.1/24",
+   "peers": [
+    {
+     "ipv4": "10.144.144.2",
+     "cidr": "10.144.144.2/24",
+     "hostname": "gaming-pc",
+     "cost": "p2p",
+     "latencyMs": 3.2,
+     "lossRate": null,
+     "tunnelProto": "udp",
+     "natType": "FullCone",
+     "version": "2.5.0"
+    }
+   ]
+  },
+  {
+   "name": "v2.7+ multi-instance array wrapper",
+   "json": [
+    {
+     "instance_id": "b61c94ff-2a48-4295-a407-aa757e6595c0",
+     "instance_name": "home-mesh",
+     "result": [
+      {
+       "cidr": "10.42.0.1/24",
+       "ipv4": "",
+       "hostname": "router-mac",
+       "cost": "Local",
+       "lat_ms": "-",
+       "loss_rate": "-",
+       "tunnel_proto": "-",
+       "nat_type": "PortRestricted",
+       "id": "5001",
+       "version": "2.7.2"
+      },
+      {
+       "cidr": "10.42.0.94/24",
+       "ipv4": "",
+       "hostname": "dev-win",
+       "cost": "ring",
+       "lat_ms": "1.5",
+       "loss_rate": "0.0%",
+       "tunnel_proto": "ring",
+       "nat_type": "-",
+       "id": "5002",
+       "version": "2.7.2"
+      },
+      {
+       "cidr": "10.42.0.250/24",
+       "ipv4": "10.42.0.250",
+       "hostname": "PublicServer_relay1",
+       "cost": "p2p",
+       "lat_ms": "19.0",
+       "loss_rate": "0.0%",
+       "tunnel_proto": "tcp",
+       "nat_type": "OpenInternet",
+       "id": "5003",
+       "version": "2.7.2"
+      }
+     ]
+    }
+   ],
+   "localIpv4": "10.42.0.1",
+   "localCidr": "10.42.0.1/24",
+   "peers": [
+    {
+     "ipv4": "10.42.0.94",
+     "cidr": "10.42.0.94/24",
+     "hostname": "dev-win",
+     "cost": "ring",
+     "latencyMs": 1.5,
+     "lossRate": 0.0,
+     "tunnelProto": "ring",
+     "natType": null,
+     "version": "2.7.2"
+    }
+   ]
+  }
+ ],
+ "nodes": [
+  {
+   "name": "single instance node info",
+   "json": {
+    "peer_id": 2258486380,
+    "ipv4_addr": "10.126.126.1/24",
+    "proxy_cidrs": ["192.168.10.0/24"],
+    "hostname": "my-mac",
+    "inst_id": "b61c94ff-2a48-4295-a407-aa757e6595c0",
+    "version": "2.7.2"
+   },
+   "ipv4": "10.126.126.1",
+   "cidr": "10.126.126.1/24",
+   "hostname": "my-mac",
+   "version": "2.7.2"
+  },
+  {
+   "name": "multi-instance wrapped node info",
+   "json": [
+    {
+     "instance_id": "aaaa-bbbb",
+     "instance_name": "mesh1",
+     "result": {
+      "peer_id": 777,
+      "ipv4_addr": "10.144.144.5/24",
+      "proxy_cidrs": [],
+      "hostname": "win-host",
+      "inst_id": "aaaa-bbbb",
+      "version": "2.7.2"
+     }
+    }
+   ],
+   "ipv4": "10.144.144.5",
+   "cidr": "10.144.144.5/24",
+   "hostname": "win-host",
+   "version": "2.7.2"
+  },
+  {
+   "name": "no-tun mode with empty ipv4_addr",
+   "json": {
+    "peer_id": 888,
+    "ipv4_addr": "",
+    "proxy_cidrs": [],
+    "hostname": "relay-only",
+    "version": "2.7.2"
+   },
+   "ipv4": null,
+   "cidr": null,
+   "hostname": "relay-only",
+   "version": "2.7.2"
+  }
+ ]
+}

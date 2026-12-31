@@ -314,11 +314,18 @@ public enum WindowStatus: Sendable, Equatable {
     }
 }
 
-/// Macs on the network that may run DeskMelt Server (the Mac reads them from the Tailscale CLI).
+/// How a peer was discovered on the network.
+public enum NetworkSource: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case easytier
+    case tailscale
+    case lan
+}
+
+/// Computers on the network (EasyTier, Tailscale, LAN) that may run DeskMelt Server.
 @MainActor
 public protocol PeerProvider: AnyObject {
     var peers: [DiscoveredPeer] { get }
-    /// Why the list is empty, e.g. "Tailscale is not running."
+    /// Why the list is empty, e.g. "EasyTier / Tailscale is not running."
     var message: String? { get }
     var isRefreshing: Bool { get }
     func refresh(port: UInt16)
@@ -333,15 +340,23 @@ public struct DiscoveredPeer: Identifiable, Sendable, Equatable {
         case unavailable
     }
 
-    /// MagicDNS name, used to connect.
+    /// Connectable host address (EasyTier IP, MagicDNS name, or LAN IP).
     public var dnsName: String
     public var name: String
     public var serverState: ServerState
+    public var networkSource: NetworkSource
+    public var latencyMs: Double?
+    /// Transport route kind when known (e.g. `"P2P"`, `"Relay (1)"`).
+    public var connectionKind: String?
     public var id: String { dnsName }
 
-    public init(dnsName: String, name: String, serverState: ServerState) {
+    public init(dnsName: String, name: String, serverState: ServerState,
+                networkSource: NetworkSource = .tailscale, latencyMs: Double? = nil, connectionKind: String? = nil) {
         self.dnsName = dnsName
         self.name = name
         self.serverState = serverState
+        self.networkSource = networkSource
+        self.latencyMs = latencyMs
+        self.connectionKind = connectionKind
     }
 }

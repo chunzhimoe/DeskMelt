@@ -5,15 +5,17 @@ import DMTheme
 import DMTransport
 import SwiftUI
 
-/// A QR code with the server's address and pairing code (`PairingLink`), for the iPad and iPhone client to scan instead of
-/// typing them. It is only shown on request: the code in it is the pairing code.
+/// A QR code with the server's address and pairing code (`PairingLink`), for clients to scan instead of
+/// typing them. Resolves EasyTier virtual IP -> Tailscale -> local private NIC IP -> manual override.
 struct PairingQRView: View {
     let controller: ServerController
     @State private var phase = Phase.loading
+    @State private var manualHost = ""
+    @State private var resolvedSource = ""
 
     private enum Phase {
         case loading
-        case ready(NSImage)
+        case ready(NSImage, host: String)
         case failed(String)
     }
 
@@ -22,11 +24,15 @@ struct PairingQRView: View {
             switch phase {
             case .loading:
                 ProgressView().frame(width: Self.side, height: Self.side)
-            case .ready(let image):
+            case .ready(let image, let host):
                 Image(nsImage: image)
                     .interpolation(.none)
                     .resizable()
                     .frame(width: Self.side, height: Self.side)
+                Text(verbatim: resolvedSource.isEmpty ? "\(host):\(controller.config.port)" : "\(host):\(controller.config.port) (\(resolvedSource))")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
                 Text(L10n.text("In DeskMelt on your iPad or iPhone, choose Add Server, then Scan QR Code."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -38,6 +44,21 @@ struct PairingQRView: View {
                     .foregroundStyle(DeskMeltTheme.warning)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            HStack(spacing: 6) {
+                TextField(L10n.text("Manual host or EasyTier IP"), text: $manualHost)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                Button(L10n.text("Use")) {
+                    let trimmed = manualHost.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.isEmpty {
+                        Task { await load() }
+                    } else {
+                        resolvedSource = L10n.text("Manual")
+                        render(host: trimmed)
+                    }
+                }
+                .controlSize(.small)
+            }
         }
         .padding(16)
         .frame(width: Self.side + 32)
@@ -48,20 +69,28 @@ struct PairingQRView: View {
 
     private func load() async {
         phase = .loading
-        do {
-            guard let host = try TailscaleStatus.selfAddress(fromJSON: try await TailscaleCLI.run(["status", "--json"])) else {
-                phase = .failed(L10n.text("Tailscale is not logged in on this Mac."))
-                return
-            }
-            let link = PairingLink(host: host, port: controller.config.port, code: controller.settings.pairingCode,
-                                   name: controller.settings.serverName)
-            if let text = link.url?.absoluteString, let image = Self.qrImage(for: text) {
-                phase = .ready(image)
-            } else {
-                phase = .failed(L10n.text("The QR code could not be made."))
-            }
-        } catch {
-            phase = .failed(error.localizedDescription)
+        let trimmedManual = manualHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedManual.isEmpty {
+            resolvedSource = L10n.text("Manual")
+            render(host: trimmedManual)
+            return
+        }
+        if let resolved = await PeerAuthorizer.shared.resolveLocalAddress(bindOverride: controller.config.bindAddress) {
+            resolvedSource = resolved.source
+            render(host: resolved.address)
+        } else {
+            resolvedSource = ""
+            phase = .failed(L10n.text("Could not determine an EasyTier, Tailscale, or local IP address. Enter one below."))
+        }
+    }
+
+    private func render(host: String) {
+        let link = PairingLink(host: host, port: controller.config.port, code: controller.settings.pairingCode,
+                               name: controller.settings.serverName)
+        if let text = link.url?.absoluteString, let image = Self.qrImage(for: text) {
+            phase = .ready(image, host: host)
+        } else {
+            phase = .failed(L10n.text("The QR code could not be made."))
         }
     }
 

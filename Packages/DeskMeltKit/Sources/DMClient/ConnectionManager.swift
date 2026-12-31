@@ -34,7 +34,8 @@ public final class ConnectionManager {
     /// Connects, or returns the existing connection to the same host and port.
     /// An empty `pairingCode` uses the one saved for this host.
     @discardableResult
-    public func connect(host: String, port: UInt16, pairingCode: String = "") -> HostConnection {
+    public func connect(host: String, port: UInt16, pairingCode: String = "",
+                        displayName: String? = nil, notes: String? = nil, networkMode: String? = nil) -> HostConnection {
         if let existing = connection(host: host, port: port) {
             switch existing.state {
             case .connecting, .connected, .reconnecting:
@@ -45,7 +46,8 @@ public final class ConnectionManager {
             remove(existing)
         }
         let connection = HostConnection(host: host, port: port, pairingCode: pairingCode, platform: platform,
-                                        settings: settings, servers: servers, iconCache: iconCache)
+                                        settings: settings, servers: servers, iconCache: iconCache,
+                                        displayName: displayName, notes: notes, networkMode: networkMode)
         connections.append(connection)
         connection.connect()
         return connection

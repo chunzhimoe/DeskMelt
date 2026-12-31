@@ -35,7 +35,14 @@ final class ServerListener: @unchecked Sendable {
         queue.async { [self] in
             do {
                 let port = NWEndpoint.Port(rawValue: config.port) ?? .any
-                let listener = try NWListener(using: .deskMelt, on: port)
+                let parameters = NWParameters.deskMelt
+                let listener: NWListener
+                if let bindAddress = config.bindAddress, !bindAddress.isEmpty {
+                    parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(bindAddress), port: port)
+                    listener = try NWListener(using: parameters)
+                } else {
+                    listener = try NWListener(using: parameters, on: port)
+                }
                 listener.stateUpdateHandler = { [weak self] state in self?.handle(state) }
                 listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
                 listener.start(queue: queue)
@@ -77,7 +84,7 @@ final class ServerListener: @unchecked Sendable {
     }
 
     private func accept(_ connection: NWConnection) {
-        guard RemoteAddressPolicy.isAllowed(connection.endpoint) else {
+        guard PeerAuthorizer.shared.isAddressAllowed(connection.endpoint) else {
             Self.logger.notice("rejected connection from \(String(describing: connection.endpoint), privacy: .public)")
             // An inbound connection that was never started is not closed by cancel() alone.
             connection.start(queue: queue)

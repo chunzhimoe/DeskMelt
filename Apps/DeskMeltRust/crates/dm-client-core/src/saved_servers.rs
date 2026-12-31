@@ -26,6 +26,12 @@ pub struct SavedServer {
     pub last_connected: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_platform: Option<ServerPlatform>,
+    /// Optional user notes (e.g. "Home desktop via EasyTier").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    /// Optional network mode label (`"easytier"`, `"tailscale"`, `"lan"`, `"custom"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_mode: Option<String>,
 }
 
 impl SavedServer {
@@ -115,7 +121,8 @@ impl SavedServerStore {
         secrets.read(&format!("{host}:{port}"))
     }
 
-    /// After a successful hello: keeps the pairing code and moves the server to the top.
+    /// After a successful hello: keeps the pairing code and moves the server to the top, preserving any existing
+    /// user notes or network mode metadata stored for this endpoint.
     #[allow(clippy::too_many_arguments)]
     pub fn record(
         &mut self,
@@ -128,6 +135,41 @@ impl SavedServerStore {
         server_platform: Option<ServerPlatform>,
         now: u64,
     ) {
+        let previous = self
+            .servers
+            .iter()
+            .find(|server| server.host == host && server.port == port)
+            .map(|server| (server.notes.clone(), server.network_mode.clone()));
+        let (notes, network_mode) = previous.unwrap_or((None, None));
+        self.record_with_metadata(
+            secrets,
+            host,
+            port,
+            pairing_code,
+            name,
+            server_id,
+            server_platform,
+            now,
+            notes,
+            network_mode,
+        );
+    }
+
+    /// Records a server connection with explicit optional notes and network mode metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_with_metadata(
+        &mut self,
+        secrets: &dyn PairingCodeStore,
+        host: &str,
+        port: u16,
+        pairing_code: &str,
+        name: &str,
+        server_id: Uuid,
+        server_platform: Option<ServerPlatform>,
+        now: u64,
+        notes: Option<String>,
+        network_mode: Option<String>,
+    ) {
         secrets.write(&format!("{host}:{port}"), pairing_code);
         self.servers.retain(|server| !(server.host == host && server.port == port));
         self.servers.insert(
@@ -139,8 +181,49 @@ impl SavedServerStore {
                 server_id: Some(server_id),
                 last_connected: now,
                 server_platform,
+                notes: notes.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                network_mode: network_mode.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             },
         );
+    }
+
+    /// Updates optional display name, notes, and network mode metadata for an existing or newly added server entry.
+    pub fn set_metadata(
+        &mut self,
+        host: &str,
+        port: u16,
+        name: Option<String>,
+        notes: Option<String>,
+        network_mode: Option<String>,
+    ) {
+        let name = name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let notes = notes.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let network_mode = network_mode.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        if let Some(existing) = self.servers.iter_mut().find(|server| server.host == host && server.port == port) {
+            if name.is_some() {
+                existing.name = name;
+            }
+            if notes.is_some() {
+                existing.notes = notes;
+            }
+            if network_mode.is_some() {
+                existing.network_mode = network_mode;
+            }
+        } else {
+            self.servers.insert(
+                0,
+                SavedServer {
+                    host: host.to_string(),
+                    port,
+                    name,
+                    server_id: None,
+                    last_connected: 0,
+                    server_platform: None,
+                    notes,
+                    network_mode,
+                },
+            );
+        }
     }
 
     /// Removes the server and its pairing code.
@@ -222,8 +305,37 @@ mod tests {
             server_id: None,
             last_connected: 0,
             server_platform: None,
+            notes: None,
+            network_mode: None,
         };
         assert_eq!(server.display_name(), "win-pc");
+    }
+
+    #[test]
+    fn metadata_fields_are_optional_backward_compatible_and_preserved_on_reconnect() {
+        let legacy = r#"[{"host":"100.64.0.2","port":47800,"name":"Legacy","lastConnected":42}]"#;
+        let parsed = SavedServerStore::from_json(legacy);
+        assert_eq!(parsed.servers().len(), 1);
+        assert_eq!(parsed.servers()[0].notes, None);
+        assert_eq!(parsed.servers()[0].network_mode, None);
+        assert!(!parsed.to_json().contains("notes"));
+        assert!(!parsed.to_json().contains("networkMode"));
+
+        let secrets = MemoryPairingCodes::default();
+        let mut store = SavedServerStore::default();
+        store.set_metadata("10.126.126.2", 47800, Some("Work PC".into()), Some("EasyTier mesh".into()), Some("easytier".into()));
+        assert_eq!(store.servers()[0].display_name(), "Work PC");
+        assert_eq!(store.servers()[0].notes.as_deref(), Some("EasyTier mesh"));
+        assert_eq!(store.servers()[0].network_mode.as_deref(), Some("easytier"));
+
+        // Reconnecting preserves notes and network_mode while updating server_id and last_connected.
+        store.record(&secrets, "10.126.126.2", 47800, "AAAA", "Work PC", id(9), Some(ServerPlatform::Windows), 500);
+        assert_eq!(store.servers()[0].notes.as_deref(), Some("EasyTier mesh"));
+        assert_eq!(store.servers()[0].network_mode.as_deref(), Some("easytier"));
+        let json = store.to_json();
+        assert!(json.contains("\"networkMode\": \"easytier\""));
+        assert!(json.contains("\"notes\": \"EasyTier mesh\""));
+        assert_eq!(SavedServerStore::from_json(&json), store);
     }
 
     #[test]

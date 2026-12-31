@@ -10,7 +10,7 @@
 | 阶段 | 名称 | 状态 | 关键交付与验证 |
 |---|---|---|---|
 | **Phase 0** | 仓库初始化、深度架构审计与可行性实证 | **PASS** | 全链路源码审计、EasyTier v2.x 实证调研、macOS 独立输入探针、基线验证、Phase 0 文档归档 |
-| **Phase 1** | 网络层解耦与 EasyTier 优先适配 | **TODO** | `NetworkPolicy`、`P-easytier-status`、`OverlayProvider`、多源 `PeerDiscovery` & `PairingQR` |
+| **Phase 1** | 网络层解耦与 EasyTier 优先适配 | **PASS** | `P-network-policy`、`P-easytier-status`、双端 `EasyTierCLI`、复合授权器、多源 `PeerDiscovery` & `PairingQR`、设置与手动添加 UI（1,361 Rust 测试 + MSVC 全工作区检查 + Swift `DMClient` 编译 + 75 条 parity 全部通过） |
 | **Phase 2** | 设备身份、端到端加密与 RBAC | **TODO** | 加密传输层（Noise/TLS 1.3）、Keychain/CredMan 密钥与指纹、服务端 RBAC |
 | **Phase 3** | 应用目录、白名单与 App Center | **TODO** | macOS/Windows 全量应用发现 + 白名单过滤 + 客户端 App Center |
 | **Phase 4** | 无缝本地启动与代理应用 | **TODO** | macOS `~/Applications/EasyApp` Spotlight 代理 + Windows 开始菜单/桌面 `.lnk` |
@@ -41,6 +41,20 @@
 | SwiftPM 核心库编译 | `swift build --package-path Packages/DeskMeltKit --target DMClient` | **PASS** | 编译 `DMClient`, `DMTransport`, `DMProtocol`, `DMInput`, `DMFileTransfer`, `DMVideo`, `DMAudio`, `DMAudioObjC`, `DMGamepad`, `DMLocalization`, `DMTheme`, `DMSettingsPictures` |
 | SwiftPM 测试套件与 SwiftUI 宏 | `swift test --package-path Packages/DeskMeltKit` | **BLOCKED (本地环境限制)** | 仅安装 CommandLineTools 缺少完整 Xcode 附带的 `_Testing_Foundation.swiftmodule`（Swift Testing）与 `SwiftUIMacros`（`WelcomeView.swift` `@Entry`），需在完整 Xcode 或 GitHub Actions macOS Runner 中运行 |
 | App 工程 `xcodebuild` | `DeskMeltServer.app` / `DeskMelt.app` | **BLOCKED (本地环境限制)** | 需完整 `/Applications/Xcode.app` 或 GitHub Actions macOS Runner |
+
+---
+
+## Phase 1 验收实录（2026-12-31）
+
+| 检查项 | 命令 | 结果 | 说明 |
+|---|---|---|---|
+| 跨语言逻辑一致性 | `python3 scripts/check-logic-parity.py` | **PASS** | `75 entries, 0 errors, 0 warnings`（新增 `P-network-policy`、`P-easytier-status`） |
+| 多端文案一致性 | `python3 scripts/check-android-strings.py` | **PASS** | `401 shared and the same, 0 different, 0 missing ja`；Windows 客户端 0 差异 |
+| Rust 全工作区单测 | `cargo +1.95-aarch64-apple-darwin test --manifest-path Apps/DeskMeltRust/Cargo.toml --locked --offline` | **PASS** | **1,361 passed, 0 failed, 0 ignored**（含 `dm-core` 新增 `network_policy` 与 `easytier_status` 共享夹具测试） |
+| Windows 全工作区交叉类型检查 | `cargo +1.95-aarch64-apple-darwin check --manifest-path Apps/DeskMeltRust/Cargo.toml --workspace --target x86_64-pc-windows-msvc --locked --offline` | **PASS** | 0 errors, 0 warnings（覆盖全部 9 个 crate 及 `cfg(windows)` 源码） |
+| SwiftPM 核心库编译 | `swift build --package-path Packages/DeskMeltKit --target DMClient` & `--target DMTheme` | **PASS** | 编译通过 |
+| Swift 语法解析检查 | `swiftc -parse -swift-version 6`（全部 15 个修改/新增 App 与 `DMClientUI` 文件） | **PASS** | 0 errors |
+| Xcode App / Swift Testing / Windows 运行时 | — | **UNVERIFIED (环境限制)** | 延后至完整 Xcode / GitHub Actions macOS Runner 及 Windows 11 真机验证 |
 
 ---
 

@@ -733,10 +733,38 @@ pub fn clear_error(id: u32) {
 
 /// Adds a server (or finds the saved one), remembers the code for it and connects.
 pub fn add_server(host: &str, port: u16, code: &str) {
+    add_server_with_metadata(host, port, code, None, None, None);
+}
+
+/// Adds a server with optional display name, notes, and network mode metadata (e.g. `"easytier"`), then connects.
+pub fn add_server_with_metadata(
+    host: &str,
+    port: u16,
+    code: &str,
+    name: Option<&str>,
+    notes: Option<&str>,
+    network_mode: Option<&str>,
+) {
     let id = APP.with(|slot| {
         let mut slot = slot.borrow_mut();
         let app = slot.as_mut()?;
         let id = app.entry_for(host, port);
+        let name = name.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let notes = notes.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let network_mode = network_mode.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        if name.is_some() || notes.is_some() || network_mode.is_some() {
+            if let Some(display) = &name
+                && let Some(entry) = app.servers.iter_mut().find(|server| server.id == id)
+                && entry.view.name.is_none()
+            {
+                entry.view.name = Some(display.clone());
+            }
+            app.saved.set_metadata(host, port, name, notes, network_mode);
+            if let Err(error) = app.saved.save(&store::servers_path()) {
+                dm_win::log!("cannot save the servers: {error}");
+            }
+            crate::settings_window::refresh_servers();
+        }
         app.selected = Some(id);
         let code = (!code.is_empty()).then(|| code.to_string());
         app.connect_with(id, code);

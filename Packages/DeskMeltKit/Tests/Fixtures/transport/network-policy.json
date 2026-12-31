@@ -1,0 +1,143 @@
+{
+ "about": "Mode-aware network access policy and CIDR matching (P-network-policy): tailscale, easytier (dynamic/allowed/default + optional tailscale alongside), lan (loopback + RFC1918 + CGNAT + ULA + link-local + allowed, never public internet IPs by default), and custom (loopback + strictly allowed). Read by Packages/DeskMeltKit/Tests/DMTransportTests/NetworkPolicyFixtureTests.swift and dm-core.",
+ "cidrParse": [
+  { "input": "10.144.144.0/24", "valid": true },
+  { "input": "10.126.126.1", "valid": true },
+  { "input": "100.64.0.0/10", "valid": true },
+  { "input": "0.0.0.0/0", "valid": true },
+  { "input": "fd6b:8c2d:91e4::/64", "valid": true },
+  { "input": "::1", "valid": true },
+  { "input": "::/0", "valid": true },
+  { "input": "::ffff:10.144.144.0/120", "valid": true },
+  { "input": "10.144.144.0/33", "valid": false },
+  { "input": "fd6b::/129", "valid": false },
+  { "input": "10.144.144.0/-1", "valid": false },
+  { "input": "10.144.144.0/", "valid": false },
+  { "input": "not-an-ip/24", "valid": false },
+  { "input": "", "valid": false },
+  { "input": "10.144.144.0/24/8", "valid": false }
+ ],
+ "policies": [
+  {
+   "name": "tailscale mode matches RemoteAddressPolicy",
+   "mode": "tailscale",
+   "allowedCidrs": ["192.168.1.0/24"],
+   "dynamicEasyTierCidrs": ["10.126.126.0/24"],
+   "allowTailscaleAlongside": false,
+   "cases": [
+    { "ip": "127.0.0.1", "allowed": true },
+    { "ip": "::1", "allowed": true },
+    { "ip": "::ffff:127.0.0.1", "allowed": true },
+    { "ip": "100.64.0.1", "allowed": true },
+    { "ip": "100.127.255.254", "allowed": true },
+    { "ip": "::ffff:100.100.1.1", "allowed": true },
+    { "ip": "fd7a:115c:a1e0::1", "allowed": true },
+    { "ip": "fd7a:115c:a1e1::1", "allowed": false },
+    { "ip": "10.126.126.2", "allowed": false },
+    { "ip": "192.168.1.10", "allowed": false },
+    { "ip": "8.8.8.8", "allowed": false }
+   ]
+  },
+  {
+   "name": "easytier default fallback subnets (no dynamic or allowed CIDRs)",
+   "mode": "easytier",
+   "allowedCidrs": [],
+   "dynamicEasyTierCidrs": [],
+   "allowTailscaleAlongside": false,
+   "cases": [
+    { "ip": "127.0.0.1", "allowed": true },
+    { "ip": "::1", "allowed": true },
+    { "ip": "10.126.126.1", "allowed": true },
+    { "ip": "10.126.126.254", "allowed": true },
+    { "ip": "::ffff:10.126.126.5", "allowed": true },
+    { "ip": "10.144.144.10", "allowed": true },
+    { "ip": "10.144.145.10", "allowed": false },
+    { "ip": "100.64.0.5", "allowed": false },
+    { "ip": "192.168.1.20", "allowed": false },
+    { "ip": "1.1.1.1", "allowed": false }
+   ]
+  },
+  {
+   "name": "easytier with dynamic subnet and tailscale alongside",
+   "mode": "easytier",
+   "allowedCidrs": ["10.99.0.0/16"],
+   "dynamicEasyTierCidrs": ["10.42.0.0/24"],
+   "allowTailscaleAlongside": true,
+   "cases": [
+    { "ip": "127.0.0.1", "allowed": true },
+    { "ip": "10.42.0.94", "allowed": true },
+    { "ip": "10.99.5.6", "allowed": true },
+    { "ip": "100.64.10.20", "allowed": true },
+    { "ip": "fd7a:115c:a1e0::42", "allowed": true },
+    { "ip": "10.126.126.1", "allowed": false },
+    { "ip": "192.168.1.1", "allowed": false },
+    { "ip": "8.8.8.8", "allowed": false }
+   ]
+  },
+  {
+   "name": "lan mode allows private RFC1918, CGNAT, ULA, link-local and rejects public IPs",
+   "mode": "lan",
+   "allowedCidrs": [],
+   "dynamicEasyTierCidrs": [],
+   "allowTailscaleAlongside": false,
+   "cases": [
+    { "ip": "127.0.0.1", "allowed": true },
+    { "ip": "::1", "allowed": true },
+    { "ip": "10.0.0.1", "allowed": true },
+    { "ip": "10.255.255.254", "allowed": true },
+    { "ip": "172.16.0.1", "allowed": true },
+    { "ip": "172.31.255.254", "allowed": true },
+    { "ip": "172.15.255.255", "allowed": false },
+    { "ip": "172.32.0.1", "allowed": false },
+    { "ip": "192.168.0.1", "allowed": true },
+    { "ip": "192.168.255.254", "allowed": true },
+    { "ip": "::ffff:192.168.1.50", "allowed": true },
+    { "ip": "192.169.0.1", "allowed": false },
+    { "ip": "100.64.0.1", "allowed": true },
+    { "ip": "100.128.0.1", "allowed": false },
+    { "ip": "fc00::1", "allowed": true },
+    { "ip": "fd6b:8c2d:91e4::1", "allowed": true },
+    { "ip": "fe80::1", "allowed": true },
+    { "ip": "8.8.8.8", "allowed": false },
+    { "ip": "1.1.1.1", "allowed": false },
+    { "ip": "203.0.113.10", "allowed": false },
+    { "ip": "2001:db8::1", "allowed": false },
+    { "ip": "2606:4700::1111", "allowed": false }
+   ]
+  },
+  {
+   "name": "custom mode allows loopback and strictly configured CIDRs",
+   "mode": "custom",
+   "allowedCidrs": ["10.200.1.0/24", "192.168.50.10", "fd6b:8c2d:91e4::/64"],
+   "dynamicEasyTierCidrs": ["10.126.126.0/24"],
+   "allowTailscaleAlongside": true,
+   "cases": [
+    { "ip": "127.0.0.1", "allowed": true },
+    { "ip": "::1", "allowed": true },
+    { "ip": "10.200.1.42", "allowed": true },
+    { "ip": "::ffff:10.200.1.42", "allowed": true },
+    { "ip": "10.200.2.1", "allowed": false },
+    { "ip": "192.168.50.10", "allowed": true },
+    { "ip": "192.168.50.11", "allowed": false },
+    { "ip": "fd6b:8c2d:91e4::99", "allowed": true },
+    { "ip": "10.126.126.1", "allowed": false },
+    { "ip": "100.64.0.1", "allowed": false },
+    { "ip": "8.8.8.8", "allowed": false }
+   ]
+  },
+  {
+   "name": "custom mode with empty CIDRs allows loopback only",
+   "mode": "custom",
+   "allowedCidrs": [],
+   "dynamicEasyTierCidrs": [],
+   "allowTailscaleAlongside": false,
+   "cases": [
+    { "ip": "127.0.0.1", "allowed": true },
+    { "ip": "::1", "allowed": true },
+    { "ip": "10.126.126.1", "allowed": false },
+    { "ip": "100.64.0.1", "allowed": false },
+    { "ip": "192.168.1.1", "allowed": false }
+   ]
+  }
+ ]
+}

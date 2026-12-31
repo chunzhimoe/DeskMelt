@@ -9,8 +9,12 @@ struct ServerInstanceConfig: Sendable {
     let instanceName: String?
     let port: UInt16
     let serverID: UUID
+    /// Optional specific IP/interface address to bind (empty/nil listens on all interfaces).
+    var bindAddress: String? = nil
     /// The port was given with `--port`, so the Port setting does not apply to this process.
     var isPortOverridden = false
+    /// The bind address was given with `--bind`, so the Bind Address setting does not apply to this process.
+    var isBindAddressOverridden = false
 
     /// Only the default server looks for updates: a test instance runs from the same app, which the default one updates.
     var updatesItself: Bool { instanceName == nil }
@@ -34,8 +38,13 @@ struct ServerInstanceConfig: Sendable {
         // `--port` first, then the port chosen in the settings.
         let portArgument = value(after: "--port").flatMap(UInt16.init)
         let port = portArgument
+            ?? (defaults.object(forKey: "listenPort") as? Int).flatMap(UInt16.init(exactly:))
             ?? (defaults.object(forKey: "port") as? Int).flatMap(UInt16.init(exactly:))
             ?? TransportDefaults.serverPort
+        let bindArgument = value(after: "--bind")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let storedBind = defaults.string(forKey: "bindAddress")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawBind = (bindArgument?.isEmpty == false ? bindArgument : nil)
+            ?? (storedBind?.isEmpty == false ? storedBind : nil)
         let serverID: UUID
         if let stored = defaults.string(forKey: "serverID").flatMap(UUID.init(uuidString:)) {
             serverID = stored
@@ -43,7 +52,9 @@ struct ServerInstanceConfig: Sendable {
             serverID = UUID()
             defaults.set(serverID.uuidString, forKey: "serverID")
         }
-        return ServerInstanceConfig(instanceName: instanceName, port: port, serverID: serverID, isPortOverridden: portArgument != nil)
+        return ServerInstanceConfig(instanceName: instanceName, port: port, serverID: serverID,
+                                    bindAddress: rawBind, isPortOverridden: portArgument != nil,
+                                    isBindAddressOverridden: bindArgument?.isEmpty == false)
     }
 }
 

@@ -35,6 +35,14 @@ public enum TailscaleProbeStatus: Equatable, Sendable {
     case notInstalled
 }
 
+/// Summary status of the local EasyTier CLI / daemon shown in Settings › About › System Information.
+public enum EasyTierProbeStatus: Equatable, Sendable {
+    case connected(address: String, peerCount: Int)
+    case noVirtualIP
+    case notRunning
+    case notInstalled
+}
+
 /// Human-readable OS & architecture summary for Settings › About › System Information.
 public enum SystemInfoOS {
     /// On the main actor: UIKit's `UIDevice` is read there (the About pages call it from their views).

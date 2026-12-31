@@ -56,7 +56,9 @@ struct DeskMeltClientApp: App {
         .windowResizability(.contentSize)
         .restorationBehavior(.disabled)
         Settings {
-            ClientSettingsView(manager: manager, mcp: .appKit, tailscaleStatus: TailscaleCLI.probeStatus,
+            ClientSettingsView(manager: manager, mcp: .appKit,
+                               tailscaleStatus: TailscaleCLI.probeStatus,
+                               easyTierStatus: { await EasyTierCLI.probeStatus() },
                                updates: AnyView(UpdateSettingsView())) {
                 AccessibilitySettingsSection()
             }
