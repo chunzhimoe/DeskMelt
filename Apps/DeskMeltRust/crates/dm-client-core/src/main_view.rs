@@ -27,6 +27,17 @@ pub enum LockKind {
 // MARK: Words
 
 pub const SERVERS: Text = Text("Servers");
+pub const APP_CENTER: Text = Text("App Center");
+pub const ALL_APPS: Text = Text("All Apps");
+pub const FAVORITES: Text = Text("Favorites");
+pub const RECENT: Text = Text("Recent");
+pub const RUNNING: Text = Text("Running");
+pub const MY_DEVICES: Text = Text("My Devices");
+pub const NO_SHARED_APPS: Text = Text("No Shared Apps");
+pub const NO_SHARED_APPS_HINT: Text = Text("Connect to a remote device and enable apps in its App Sharing settings.");
+pub const ADD_TO_FAVORITES: Text = Text("Add to Favorites");
+pub const REMOVE_FROM_FAVORITES: Text = Text("Remove from Favorites");
+pub const QUIT_REMOTE_APP_TITLE: Text = Text("Quit Remote App");
 pub const APPS: Text = Text("Apps");
 pub const REFRESH: Text = Text("Refresh");
 pub const DISCONNECT: Text = Text("Disconnect");
@@ -343,7 +354,18 @@ pub enum WindowCommand {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppCommand {
     Open,
+    ToggleFavorite,
+    StopViewing,
     Quit,
+}
+
+/// Confirmation message shown before quitting a remote application from the client.
+pub fn confirm_quit_app_message(language: Language, app: &str, server: &str) -> String {
+    crate::localized::text(
+        language,
+        "Quit {app} on {server}? Unsaved changes on the remote machine may be lost.",
+        &[("app", app.to_string()), ("server", server.to_string())],
+    )
 }
 
 fn item<C>(command: C, language: Language, text: Text) -> MenuEntry<C> {
@@ -401,6 +423,33 @@ pub fn window_menu(is_open: bool, is_minimized: bool, is_display: bool, app_name
 pub fn app_menu(is_running: bool, app_name: &str, language: Language) -> Vec<MenuEntry<AppCommand>> {
     let mut entries = vec![item(AppCommand::Open, language, Text("Open"))];
     if is_running {
+        entries.push(quit_item(AppCommand::Quit, language, app_name));
+    }
+    entries
+}
+
+/// The menu of an app tile in the Unified App Center / server catalog: open, favorite toggle, stop viewing open
+/// windows for this app, and confirmed remote quit while running.
+pub fn app_center_menu(
+    is_running: bool,
+    is_favorite: bool,
+    has_open_windows: bool,
+    app_name: &str,
+    language: Language,
+) -> Vec<MenuEntry<AppCommand>> {
+    let mut entries = vec![
+        item(AppCommand::Open, language, Text("Open")),
+        item(
+            AppCommand::ToggleFavorite,
+            language,
+            if is_favorite { REMOVE_FROM_FAVORITES } else { ADD_TO_FAVORITES },
+        ),
+    ];
+    if has_open_windows {
+        entries.push(item(AppCommand::StopViewing, language, STOP_VIEWING));
+    }
+    if is_running {
+        entries.push(MenuEntry::Separator);
         entries.push(quit_item(AppCommand::Quit, language, app_name));
     }
     entries
@@ -636,6 +685,16 @@ mod tests {
         assert_eq!(labels(&app_menu(false, "Notes", Language::English)), ["Open"]);
         assert_eq!(labels(&app_menu(true, "Notes", Language::English)), ["Open", "Quit Notes"]);
         assert_eq!(labels(&app_menu(true, "メモ", Language::Japanese)), ["開く", "メモを終了"]);
+        assert_eq!(
+            labels(&app_center_menu(true, false, true, "Notes", Language::English)),
+            ["Open", "Add to Favorites", "Stop Viewing", "-", "Quit Notes"]
+        );
+        assert_eq!(
+            labels(&app_center_menu(false, true, false, "Notes", Language::English)),
+            ["Open", "Remove from Favorites"]
+        );
+        assert!(confirm_quit_app_message(Language::English, "Notes", "Studio Mac").contains("Notes"));
+        assert!(confirm_quit_app_message(Language::Japanese, "メモ", "Studio Mac").contains("メモ"));
     }
 
     #[test]
@@ -661,7 +720,7 @@ mod tests {
     #[test]
     fn every_word_is_in_both_languages() {
         for text in [
-            SERVERS, APPS, REFRESH, DISCONNECT, CONNECT, CONNECT_TIP, ADD_SERVER, ADD_SERVER_ELLIPSIS, NO_SERVER_SELECTED, NO_SERVER_HINT, NO_WINDOWS, LOADING_WINDOWS,
+            SERVERS, APP_CENTER, ALL_APPS, FAVORITES, RECENT, RUNNING, MY_DEVICES, NO_SHARED_APPS, NO_SHARED_APPS_HINT, ADD_TO_FAVORITES, REMOVE_FROM_FAVORITES, QUIT_REMOTE_APP_TITLE, APPS, REFRESH, DISCONNECT, CONNECT, CONNECT_TIP, ADD_SERVER, ADD_SERVER_ELLIPSIS, NO_SERVER_SELECTED, NO_SERVER_HINT, NO_WINDOWS, LOADING_WINDOWS,
             NO_WINDOWS_HINT, SEARCH_PROMPT, NO_SEARCH_RESULTS, NO_SEARCH_RESULTS_HINT, CLEAR_SEARCH, HIDE_SIDEBAR, SHOW_SIDEBAR, TAILNET, LOOK_FOR_PEERS, ON_TAILNET, CHOOSE_PEER,
             CONNECT_ELLIPSIS, PEER_AVAILABLE_HINT, PEER_UNAVAILABLE_HINT, MINIMIZED, OPEN_BADGE, STOP_VIEWING, DISMISS, OK, UNLOCK_BUTTON, OPEN_ENTIRE_SCREEN, ALLOW, NOT_NOW, SETTINGS, HOST, HOST_PROMPT, PORT, PAIRING_CODE, CODE_PROMPT,
             CODE_SAVED, CANCEL, ADD_SERVER_HINT, PAIRING_LINK_HINT, PASSWORD, UNLOCK, UNLOCK_NOTE, CODE, SIX_DIGIT_CODE, USE_PAIRING_CODE,

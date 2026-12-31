@@ -30,6 +30,9 @@ final class ServerSettings {
         /// Phase 2 transport security settings.
         var requireEncryption: Bool = true
         var allowLegacyPlaintextOnTailscale: Bool = false
+        /// Phase 3 default-deny application sharing whitelist and user-added `.app` paths.
+        var appSharingPolicy: AppSharingPolicy = .defaultDeny
+        var customAppPaths: [String] = []
 
         func networkPolicy(dynamicEasyTierCidrs: [CIDRPrefix] = []) -> NetworkPolicy {
             NetworkPolicy(
@@ -69,6 +72,8 @@ final class ServerSettings {
         static let allowTailscaleAlongside = "allowTailscaleAlongside"
         static let requireEncryption = "requireEncryption"
         static let allowLegacyPlaintextOnTailscale = "allowLegacyPlaintextOnTailscale"
+        static let appSharingPolicy = "appSharingPolicy"
+        static let customAppPaths = "customAppPaths"
     }
 
     nonisolated static let current = Mutex(Snapshot(serverName: "", pairingCode: "", allowsOtherTailscaleUsers: false,
@@ -113,6 +118,8 @@ final class ServerSettings {
     var allowTailscaleAlongside: Bool { didSet { save(allowTailscaleAlongside, Key.allowTailscaleAlongside) } }
     var requireEncryption: Bool { didSet { save(requireEncryption, Key.requireEncryption) } }
     var allowLegacyPlaintextOnTailscale: Bool { didSet { save(allowLegacyPlaintextOnTailscale, Key.allowLegacyPlaintextOnTailscale) } }
+    var appSharingPolicy: AppSharingPolicy { didSet { saveCodable(appSharingPolicy, Key.appSharingPolicy) } }
+    var customAppPaths: [String] { didSet { save(customAppPaths, Key.customAppPaths) } }
     private(set) var pairingCode: String
 
     init(config: ServerInstanceConfig) {
@@ -138,6 +145,9 @@ final class ServerSettings {
         allowTailscaleAlongside = defaults.object(forKey: Key.allowTailscaleAlongside) as? Bool ?? true
         requireEncryption = defaults.object(forKey: Key.requireEncryption) as? Bool ?? true
         allowLegacyPlaintextOnTailscale = defaults.object(forKey: Key.allowLegacyPlaintextOnTailscale) as? Bool ?? false
+        appSharingPolicy = defaults.data(forKey: Key.appSharingPolicy)
+            .flatMap { try? JSONDecoder().decode(AppSharingPolicy.self, from: $0) } ?? .defaultDeny
+        customAppPaths = defaults.stringArray(forKey: Key.customAppPaths) ?? []
         pairingCode = KeychainStore.read(service: config.pairingCodeService, account: config.pairingCodeAccount) ?? ""
         if pairingCode.isEmpty { regeneratePairingCode() }
         publish()
@@ -199,6 +209,31 @@ final class ServerSettings {
         return trimmed
     }
 
+    func setAppShared(_ enabled: Bool, app: ScannedApp) {
+        var updated = appSharingPolicy
+        updated.setEnabled(enabled, appId: app.appId, displayName: app.displayName,
+                           version: app.version, category: app.category)
+        appSharingPolicy = updated
+    }
+
+    func addCustomAppPath(_ path: String) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !customAppPaths.contains(trimmed) else { return }
+        customAppPaths.append(trimmed)
+    }
+
+    func removeCustomAppPath(_ path: String) {
+        customAppPaths.removeAll { $0 == path }
+    }
+
+    private func saveCodable<T: Encodable>(_ value: T, _ key: String) {
+        if let data = try? JSONEncoder().encode(value) {
+            defaults.set(data, forKey: key)
+        }
+        publish()
+        onChange?()
+    }
+
     private func publish() {
         let snapshot = Snapshot(serverName: serverName, pairingCode: pairingCode,
                                 allowsOtherTailscaleUsers: allowsOtherTailscaleUsers,
@@ -210,7 +245,9 @@ final class ServerSettings {
                                 easyTierCliPath: Self.normalizedOptional(easyTierCliPath),
                                 allowTailscaleAlongside: allowTailscaleAlongside,
                                 requireEncryption: requireEncryption,
-                                allowLegacyPlaintextOnTailscale: allowLegacyPlaintextOnTailscale)
+                                allowLegacyPlaintextOnTailscale: allowLegacyPlaintextOnTailscale,
+                                appSharingPolicy: appSharingPolicy,
+                                customAppPaths: customAppPaths)
         Self.current.withLock { $0 = snapshot }
     }
 }

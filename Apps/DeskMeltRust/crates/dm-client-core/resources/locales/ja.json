@@ -408,5 +408,17 @@
   "A security prompt (such as User Account Control) is open on the remote PC. Open the entire screen to answer it.": "リモートの PC でセキュリティの確認（ユーザー アカウント制御など）が表示されています。応答するには、画面全体を開いてください。",
   "Allow": "許可",
   "Not Now": "今はしない",
-  "Control Administrator Windows": "管理者のウィンドウを操作"
+  "Control Administrator Windows": "管理者のウィンドウを操作",
+  "App Center": "アプリセンター",
+  "All Apps": "すべてのアプリ",
+  "Favorites": "お気に入り",
+  "Recent": "最近使用",
+  "Running": "実行中",
+  "My Devices": "マイデバイス",
+  "No Shared Apps": "共有アプリがありません",
+  "Connect to a remote device and enable apps in its App Sharing settings.": "リモートデバイスに接続し、アプリ共有設定でアプリを有効にしてください。",
+  "Add to Favorites": "お気に入りに追加",
+  "Remove from Favorites": "お気に入りから削除",
+  "Quit Remote App": "リモートアプリを終了",
+  "Quit {app} on {server}? Unsaved changes on the remote machine may be lost.": "{server} 上の {app} を終了しますか？リモートマシン上の未保存の変更が失われる可能性があります。"
 }

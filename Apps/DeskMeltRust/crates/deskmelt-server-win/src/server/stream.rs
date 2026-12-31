@@ -2222,7 +2222,7 @@ mod codec_tests {
             codec,
             reconfigure: Mutex::new(()),
             id: 7,
-            outbox: Outbox { stream: Arc::new(Mutex::new(sender)) },
+            outbox: Outbox::plain(sender),
             devices: Devices { winrt: d3d::winrt_device(&device).unwrap(), device },
             frame_rate: 60,
             monitor_scale: 1.0,

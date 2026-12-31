@@ -267,17 +267,22 @@ final class ClientSession: @unchecked Sendable {
             return
         }
         guard let permissions = currentPermissions() else { return }
+        let sharingSnapshot = ServerSettings.current.withLock { ($0.appSharingPolicy, $0.customAppPaths) }
+        let sharingPolicy = sharingSnapshot.0
+        let customAppPaths = sharingSnapshot.1
+        let activeDeviceID = peerDeviceID
         switch message {
         case .listWindows:
             guard permissions.permitsAction(.view) else {
                 send(.windowList([]))
                 return
             }
-            perform { .windowList(try await WindowCatalog.list()) }
+            perform { .windowList(try await WindowCatalog.list(policy: sharingPolicy, deviceId: activeDeviceID, permissions: permissions)) }
         case .setNotificationForwarding(let isEnabled):
             forwardsNotifications.withLock { $0 = isEnabled && permissions.permitsAction(.view) }
         case .openNotification(let id, let appID):
             guard permissions.permitsAction(.view) else { return }
+            if let appID, !sharingPolicy.isAppAllowed(appID, deviceId: activeDeviceID, permissions: permissions) { return }
             perform {
                 let isAllowed = ServerSettings.current.withLock { $0.forwardsNotifications }
                 return .notificationOpened(id: id, windowID: isAllowed ? await NotificationWatcher.shared.open(id: id, appID: appID) : nil)
@@ -287,38 +292,43 @@ final class ClientSession: @unchecked Sendable {
                 send(.appList([]))
                 return
             }
-            let allowedApps = permissions.allowedAppIds
             perform {
-                let all = await DockApps.list()
-                if let allowedApps {
-                    return .appList(all.filter { allowedApps.contains($0.bundleID) })
-                }
-                return .appList(all)
+                .appList(await AppCatalog.launchableApps(allowedBy: sharingPolicy, deviceId: activeDeviceID,
+                                                         permissions: permissions, customPaths: customAppPaths))
             }
         case .launchApp(let bundleID):
-            guard permissions.permitsAction(.launch), permissions.permitsApp(bundleID) else {
+            guard sharingPolicy.isLaunchAllowed(bundleID, deviceId: activeDeviceID, permissions: permissions) else {
                 send(.error(L10n.text("This device does not have permission to launch this app.")))
                 return
             }
-            perform { .appLaunched(bundleID: bundleID, windowID: try await AppLauncher.launch(bundleID: bundleID)) }
+            perform {
+                .appLaunched(bundleID: bundleID,
+                             windowID: try await AppLauncher.launch(bundleID: bundleID, deviceId: activeDeviceID,
+                                                                    permissions: permissions, policy: sharingPolicy,
+                                                                    customAppPaths: customAppPaths))
+            }
         case .closeRemoteWindow(let windowID):
             guard permissions.permitsAction(.control) else {
                 send(.error(L10n.text("This device does not have control permission.")))
                 return
             }
             perform {
+                _ = try await WindowCatalog.window(windowID, policy: sharingPolicy, deviceId: activeDeviceID, permissions: permissions)
                 try await RemoteWindowActions.close(windowID: windowID)
-                return .windowList(try await WindowCatalog.list())
+                return .windowList(try await WindowCatalog.list(policy: sharingPolicy, deviceId: activeDeviceID, permissions: permissions))
             }
         case .quitApp(let bundleID):
-            guard permissions.permitsAction(.control) else {
+            guard permissions.permitsAction(.control),
+                  sharingPolicy.isAppAllowed(bundleID, deviceId: activeDeviceID, permissions: permissions)
+            else {
                 send(.error(L10n.text("This device does not have control permission.")))
                 return
             }
             perform { [connection] in
                 try await RemoteWindowActions.quit(bundleID: bundleID)
-                connection.send(.control(.windowList(try await WindowCatalog.list())))
-                return .appList(await DockApps.list())
+                connection.send(.control(.windowList(try await WindowCatalog.list(policy: sharingPolicy, deviceId: activeDeviceID, permissions: permissions))))
+                return .appList(await AppCatalog.launchableApps(allowedBy: sharingPolicy, deviceId: activeDeviceID,
+                                                                permissions: permissions, customPaths: customAppPaths))
             }
         case .listWidgets:
             guard permissions.permitsAction(.view) else { return }
@@ -351,13 +361,15 @@ final class ClientSession: @unchecked Sendable {
         case .requestThumbnail(let windowID, let maxPixelSize):
             guard permissions.permitsAction(.view) else { return }
             let size = EncodingPolicy.thumbnailPixelSize(maxPixelSize)
-            perform { .thumbnail(windowID: windowID, jpeg: try await WindowCatalog.thumbnail(of: windowID, maxPixelSize: size)) }
+            perform { .thumbnail(windowID: windowID, jpeg: try await WindowCatalog.thumbnail(of: windowID, maxPixelSize: size,
+                                                                                             policy: sharingPolicy, deviceId: activeDeviceID,
+                                                                                             permissions: permissions)) }
         case .openStream(let request):
             guard permissions.permitsAction(.view) else {
                 send(.error(L10n.text("This device does not have view permission.")))
                 return
             }
-            openStream(request)
+            openStream(request, policy: sharingPolicy, deviceId: activeDeviceID, permissions: permissions)
         case .closeStream(let streamID):
             caretTrackedStreams.remove(streamID)
             sentCarets[streamID] = nil
@@ -935,13 +947,13 @@ final class ClientSession: @unchecked Sendable {
         }
     }
 
-    private func openStream(_ request: OpenStream) {
+    private func openStream(_ request: OpenStream, policy: AppSharingPolicy, deviceId: String?, permissions: DevicePermissions) {
         autoOpen.undecline(request.windowID)
         // The client chooses the profile, but never a frame rate above this server's setting (as on Windows).
         let encoding = EncodingPolicy.profile(requested: request.encoding, server: ServerSettings.current.withLock { $0.encoding })
         startStream(encoding: encoding, clientScale: request.clientScale,
                     priority: request.priority, parentStreamID: nil, includesOwnApps: request.includesOwnApps ?? false) {
-            try await WindowCatalog.openSource(request.windowID)
+            try await WindowCatalog.openSource(request.windowID, policy: policy, deviceId: deviceId, permissions: permissions)
         }
     }
 

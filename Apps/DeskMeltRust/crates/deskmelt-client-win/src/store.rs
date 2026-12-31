@@ -28,6 +28,11 @@ pub fn servers_path() -> PathBuf {
     roaming().join("servers.json")
 }
 
+/// Persistent Unified Remote App Center state (favorites, recent launches, custom ordering).
+pub fn app_center_path() -> PathBuf {
+    roaming().join("app_center.json")
+}
+
 /// The app icons kept between launches, a cache that may be deleted at any time (`history`, `dm_client_core::client_history`).
 pub fn app_icons_path() -> PathBuf {
     local().join("AppIcons")

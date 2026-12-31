@@ -2,6 +2,7 @@ import AppKit
 @preconcurrency import ApplicationServices
 import DMLocalization
 import DMProtocol
+import DMTransport
 import Foundation
 import ImageIO
 import os
@@ -46,15 +47,23 @@ enum WindowCatalog {
         Int((ContinuousClock.now - start) / .milliseconds(1))
     }
 
-    static func list() async throws -> [WindowInfo] {
+    static func list(
+        policy: AppSharingPolicy? = nil,
+        deviceId: String? = nil,
+        permissions: DevicePermissions = .fullAccess
+    ) async throws -> [WindowInfo] {
         let started = ContinuousClock.now
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         let captureTime = milliseconds(since: started)
         let accessibilityStarted = ContinuousClock.now
-        let minimized = await minimizedWindows()
+        let minimized = await minimizedWindows().filter { isAuthorized(bundleID: $0.bundleID, policy: policy, deviceId: deviceId, permissions: permissions) }
         let accessibilityTime = milliseconds(since: accessibilityStarted)
         let minimizedIDs = Set(minimized.map(\.windowID))
-        let windows = (content.windows.filter { isShareable($0) && !minimizedIDs.contains($0.windowID) }.map(info) + minimized)
+        let windows = (content.windows.filter {
+            isShareable($0)
+                && !minimizedIDs.contains($0.windowID)
+                && isAuthorized(bundleID: $0.owningApplication?.bundleIdentifier, policy: policy, deviceId: deviceId, permissions: permissions)
+        }.map(info) + minimized)
             .sorted { ($0.appName, $0.title, $0.windowID) < ($1.appName, $1.title, $1.windowID) }
         let front = await MainActor.run { frontmostWindowID(among: Set(windows.map(\.windowID))) }
         let marked = windows.map { window -> WindowInfo in
@@ -62,12 +71,26 @@ enum WindowCatalog {
             if window.windowID == front { window.isFrontmost = true }
             return window
         }
-        let entries = await displays(in: content).map(\.info) + marked
+        // Only expose entire-screen displays when not restricted to an app whitelist.
+        let includeDisplays = (policy?.whitelistOnly != true) && permissions.permitsAction(.view)
+        let displayEntries = includeDisplays ? await displays(in: content).map(\.info) : []
+        let entries = displayEntries + marked
         timingLogger.info("""
             list: \(milliseconds(since: started)) ms (ScreenCaptureKit \(captureTime) ms, minimized windows by accessibility \
             \(accessibilityTime) ms), \(entries.count) entries
             """)
         return entries
+    }
+
+    static func isAuthorized(
+        bundleID: String?,
+        policy: AppSharingPolicy?,
+        deviceId: String?,
+        permissions: DevicePermissions
+    ) -> Bool {
+        guard let policy else { return true }
+        guard let bundleID, !bundleID.isEmpty else { return !policy.whitelistOnly }
+        return policy.isAppAllowed(bundleID, deviceId: deviceId, permissions: permissions)
     }
 
     /// The topmost listed window of the frontmost app. The on-screen window list is ordered front to back; nil while
@@ -126,11 +149,16 @@ enum WindowCatalog {
     }
 
     /// Only an explicit open restores a minimized window; catalog and thumbnail reads keep it minimized.
-    static func openSource(_ windowID: UInt32) async throws -> (StreamSource, SCShareableContent) {
-        guard let offered = try await list().first(where: { $0.windowID == windowID }) else {
+    static func openSource(
+        _ windowID: UInt32,
+        policy: AppSharingPolicy? = nil,
+        deviceId: String? = nil,
+        permissions: DevicePermissions = .fullAccess
+    ) async throws -> (StreamSource, SCShareableContent) {
+        guard let offered = try await list(policy: policy, deviceId: deviceId, permissions: permissions).first(where: { $0.windowID == windowID }) else {
             throw WindowCatalogError.windowNotFound(windowID)
         }
-        guard offered.isMinimized == true else { return try await source(windowID) }
+        guard offered.isMinimized == true else { return try await source(windowID, policy: policy, deviceId: deviceId, permissions: permissions) }
         let restored = await MainActor.run {
             guard SessionMonitor.current(includesSystemDialog: false).acceptsInput,
                   let window = AXWindowController.windows(processID: offered.processID).first(where: {
@@ -144,7 +172,7 @@ enum WindowCatalog {
         try await Task.sleep(for: .milliseconds(150))
         var previousFrame: CGRect?
         for _ in 0..<20 {
-            if let found = try? await source(windowID) {
+            if let found = try? await source(windowID, policy: policy, deviceId: deviceId, permissions: permissions) {
                 guard found.0.info.processID == offered.processID else { throw WindowCatalogError.windowNotFound(windowID) }
                 let frame = found.0.info.frame
                 if frame == previousFrame { return found }
@@ -178,20 +206,34 @@ enum WindowCatalog {
     }
 
     /// A display or a window that `list()` would offer.
-    static func source(_ windowID: UInt32) async throws -> (StreamSource, SCShareableContent) {
+    static func source(
+        _ windowID: UInt32,
+        policy: AppSharingPolicy? = nil,
+        deviceId: String? = nil,
+        permissions: DevicePermissions = .fullAccess
+    ) async throws -> (StreamSource, SCShareableContent) {
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-        if let entry = await displays(in: content).first(where: { $0.info.windowID == windowID }) {
+        if policy?.whitelistOnly != true,
+           let entry = await displays(in: content).first(where: { $0.info.windowID == windowID }) {
             return (.display(entry.display, entry.info), content)
         }
-        let (window, windowContent) = try await window(windowID)
+        let (window, windowContent) = try await window(windowID, policy: policy, deviceId: deviceId, permissions: permissions)
         return (.window(window), windowContent)
     }
 
     /// Looks the window up again so that its frame is current. Only windows that `list()` would offer are returned,
-    /// so a client cannot capture other windows (such as DeskMelt's own) by guessing IDs.
-    static func window(_ windowID: UInt32) async throws -> (SCWindow, SCShareableContent) {
+    /// so a client cannot capture other windows (such as DeskMelt's own or non-whitelisted apps) by guessing IDs.
+    static func window(
+        _ windowID: UInt32,
+        policy: AppSharingPolicy? = nil,
+        deviceId: String? = nil,
+        permissions: DevicePermissions = .fullAccess
+    ) async throws -> (SCWindow, SCShareableContent) {
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-        guard let window = content.windows.first(where: { $0.windowID == windowID }), isShareable(window) else {
+        guard let window = content.windows.first(where: { $0.windowID == windowID }),
+              isShareable(window),
+              isAuthorized(bundleID: window.owningApplication?.bundleIdentifier, policy: policy, deviceId: deviceId, permissions: permissions)
+        else {
             throw WindowCatalogError.windowNotFound(windowID)
         }
         return (window, content)
@@ -269,10 +311,16 @@ enum WindowCatalog {
         SCContentFilter(display: display, excludingApplications: excludesOwnApps ? ownApps(in: content) : [], exceptingWindows: [])
     }
 
-    static func thumbnail(of windowID: UInt32, maxPixelSize: Int) async throws -> Data {
+    static func thumbnail(
+        of windowID: UInt32,
+        maxPixelSize: Int,
+        policy: AppSharingPolicy? = nil,
+        deviceId: String? = nil,
+        permissions: DevicePermissions = .fullAccess
+    ) async throws -> Data {
         let started = ContinuousClock.now
         defer { timingLogger.info("thumbnail of window \(windowID): \(milliseconds(since: started)) ms") }
-        let (source, content) = try await source(windowID)
+        let (source, content) = try await source(windowID, policy: policy, deviceId: deviceId, permissions: permissions)
         let frame = source.info.frame
         let scale = min(1, Double(maxPixelSize) / max(frame.width, frame.height, 1))
         let configuration = SCStreamConfiguration()

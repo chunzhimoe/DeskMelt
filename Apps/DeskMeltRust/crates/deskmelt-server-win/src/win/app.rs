@@ -51,9 +51,10 @@ pub fn executable(path: &str) -> Identity {
     Identity { id, name, launch: path.to_string() }
 }
 
-/// The executable's path in lower case: the same app's windows share it.
+/// Deterministic, path-separator-free identifier (`win.<stem>.<hash8>`): the same app's windows, shortcuts,
+/// registry entries, and whitelist rules all resolve to the same stable `app_id`.
 pub fn identifier(path: &str) -> String {
-    path.to_lowercase()
+    dm_core::app_sharing_policy::windows_app_id_from_path(path)
 }
 
 fn cached_name(id: &str, make: impl FnOnce() -> Option<String>) -> Option<String> {

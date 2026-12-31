@@ -4,6 +4,7 @@
 pub mod address;
 pub mod annexb;
 pub mod app_icon;
+pub mod app_sharing_policy;
 pub mod buttons;
 pub mod canvas;
 pub mod capabilities;

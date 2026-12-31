@@ -815,6 +815,26 @@
       ]
     },
     {
+      "id": "P-app-sharing-policy",
+      "title": "Server: default-deny application sharing whitelist policy and per-device app filtering",
+      "status": "fixture",
+      "fixtures": [
+        "transport/app-sharing-policy.json"
+      ],
+      "swift": [
+        {
+          "path": "Packages/DeskMeltKit/Sources/DMTransport/AppSharingPolicy.swift",
+          "symbol": "isAppAllowed"
+        }
+      ],
+      "rust": [
+        {
+          "path": "Apps/DeskMeltRust/crates/dm-core/src/app_sharing_policy.rs",
+          "symbol": "is_app_allowed"
+        }
+      ]
+    },
+    {
       "id": "P-local-ime",
       "title": "Client: who gets a hardware key with the local input method (rules mobile / mac / windows)",
       "status": "fixture",

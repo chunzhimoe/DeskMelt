@@ -23,7 +23,7 @@ public struct MainView<Accessory: View>: View {
     private let manager: ConnectionManager
     private let peerProvider: (any PeerProvider)?
     private let accessory: Accessory
-    @State private var selection: SidebarItem?
+    @State private var selection: SidebarItem? = .appCenter(.all)
     @State private var addServerRequest: AddServerRequest?
     @State private var searchText = ""
     @Environment(\.openClientSettings) private var openClientSettings
@@ -81,10 +81,16 @@ public struct MainView<Accessory: View>: View {
         if OnboardingCenter.shared.takeAddServerRequest() { addServerRequest = AddServerRequest(host: "") }
     }
 
-    /// Whether a saved server's windows are shown (the search field is for them).
+    /// Whether the search field is shown (App Center or a selected server's windows).
     private var showsSearch: Bool {
-        guard case .server(let id) = selection else { return false }
-        return ServerEntry.all(in: manager).contains { $0.id == id }
+        switch selection {
+        case .appCenter:
+            return true
+        case .server(let id):
+            return ServerEntry.all(in: manager).contains { $0.id == id }
+        case .peer, nil:
+            return false
+        }
     }
 
     /// The search field and the settings gear at the top right of the main screen: on every client the gear is right of the search
@@ -123,6 +129,10 @@ public struct MainView<Accessory: View>: View {
     @ViewBuilder
     private var detail: some View {
         switch selection {
+        case .appCenter(let filter):
+            AppCenterGridView(manager: manager, filter: filter, searchText: $searchText) {
+                addServerRequest = AddServerRequest(host: "")
+            }
         case .server(let id):
             if let entry = ServerEntry.all(in: manager).first(where: { $0.id == id }) {
                 ServerDetailView(manager: manager, entry: entry, searchText: $searchText)
@@ -168,6 +178,7 @@ extension MainView where Accessory == EmptyView {
 }
 
 enum SidebarItem: Hashable {
+    case appCenter(AppCenterFilter)
     case server(id: String)
     case peer(dnsName: String)
 }
@@ -213,8 +224,23 @@ private struct ServerSidebar: View {
     let addServer: () -> Void
 
     var body: some View {
+        let allItems = manager.appCenter.items(from: manager)
+        let favCount = allItems.filter(\.isFavorite).count
+        let recentCount = allItems.filter { $0.lastUsedAt != nil }.count
+        let runningCount = allItems.filter(\.isRunning).count
+
         List(selection: $selection) {
-            Section(L10n.text("Servers")) {
+            Section(L10n.text("App Center")) {
+                appCenterSidebarRow(title: L10n.text("All Apps"), systemImage: "square.grid.2x2", count: allItems.count)
+                    .tag(SidebarItem.appCenter(.all))
+                appCenterSidebarRow(title: L10n.text("Favorites"), systemImage: "star.fill", count: favCount)
+                    .tag(SidebarItem.appCenter(.favorites))
+                appCenterSidebarRow(title: L10n.text("Recent"), systemImage: "clock", count: recentCount)
+                    .tag(SidebarItem.appCenter(.recent))
+                appCenterSidebarRow(title: L10n.text("Running"), systemImage: "play.circle.fill", count: runningCount)
+                    .tag(SidebarItem.appCenter(.running))
+            }
+            Section(L10n.text("My Devices")) {
                 ForEach(ServerEntry.all(in: manager)) { entry in
                     ServerRow(entry: entry)
                         .tag(SidebarItem.server(id: entry.id))
@@ -256,6 +282,18 @@ private struct ServerSidebar: View {
             .padding(12)
         }
         .onAppear { peerProvider?.refresh(port: TransportDefaults.serverPort) }
+    }
+
+    private func appCenterSidebarRow(title: String, systemImage: String, count: Int) -> some View {
+        HStack {
+            Label(title, systemImage: systemImage)
+            Spacer()
+            if count > 0 {
+                Text(verbatim: "\(count)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 
     /// Macs and Windows PCs on the tailnet that are not saved yet; those running DeskMelt Server first.
@@ -415,6 +453,218 @@ struct ConnectionIndicator: View {
         case .connecting, .reconnecting: DeskMeltTheme.warning
         case .failed: DeskMeltTheme.danger
         case .closed, nil: .gray.opacity(0.4)
+        }
+    }
+}
+
+// MARK: - Unified App Center Grid
+
+private struct AppCenterGridView: View {
+    let manager: ConnectionManager
+    let filter: AppCenterFilter
+    @Binding var searchText: String
+    let addServer: () -> Void
+
+    @State private var selectedCategory = "all"
+    @State private var pendingQuitItem: AppCenterItem?
+
+    private static let categories = ["all", "design", "office", "dev", "browser", "media", "utility", "other"]
+
+    var body: some View {
+        let allItems = manager.appCenter.items(from: manager)
+        let shown = manager.appCenter.filtered(allItems, filter: filter, category: selectedCategory, searchText: searchText)
+        let favorites = allItems.filter(\.isFavorite)
+
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(title)
+                        .font(.title2.weight(.semibold))
+                    Spacer()
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(Self.categories, id: \.self) { category in
+                                Button(categoryLabel(category)) {
+                                    selectedCategory = category
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .tint(selectedCategory == category ? DeskMeltTheme.brand : Color.secondary)
+                            }
+                        }
+                    }
+                }
+
+                if filter == .all, searchText.trimmingCharacters(in: .whitespaces).isEmpty,
+                   selectedCategory == "all", !favorites.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(L10n.text("Favorites")).font(.headline)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 12) {
+                                ForEach(favorites) { item in
+                                    AppCenterTile(item: item, icon: icon(for: item),
+                                                  onLaunch: { manager.launchApp(serverKey: item.serverKey, appId: item.appId) },
+                                                  onToggleFavorite: { manager.appCenter.toggleFavorite(serverKey: item.serverKey, appId: item.appId) },
+                                                  onStopViewing: { stopViewing(item) },
+                                                  onRequestQuit: { pendingQuitItem = item })
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                }
+
+                if allItems.isEmpty {
+                    ContentUnavailableView {
+                        Label(L10n.text("No Remote Apps Yet"), systemImage: "square.grid.2x2")
+                    } description: {
+                        Text(L10n.text("Connect to a Mac or Windows server and enable shared apps in its App Sharing whitelist."))
+                    } actions: {
+                        Button(L10n.text("Add Server…"), action: addServer)
+                            .buttonStyle(.brand)
+                    }
+                    .padding(.top, 40)
+                } else if shown.isEmpty {
+                    ContentUnavailableView.search(text: searchText)
+                        .padding(.top, 40)
+                } else {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 200), spacing: 16)], spacing: 16) {
+                        ForEach(shown) { item in
+                            AppCenterTile(item: item, icon: icon(for: item),
+                                          onLaunch: { manager.launchApp(serverKey: item.serverKey, appId: item.appId) },
+                                          onToggleFavorite: { manager.appCenter.toggleFavorite(serverKey: item.serverKey, appId: item.appId) },
+                                          onStopViewing: { stopViewing(item) },
+                                          onRequestQuit: { pendingQuitItem = item })
+                        }
+                    }
+                }
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .alert(
+            L10n.text("Quit Remote App?"),
+            isPresented: Binding(get: { pendingQuitItem != nil }, set: { if !$0 { pendingQuitItem = nil } }),
+            presenting: pendingQuitItem
+        ) { item in
+            Button(L10n.text("Cancel"), role: .cancel) { pendingQuitItem = nil }
+            Button(L10n.text("Quit \(item.name)"), role: .destructive) {
+                manager.connection(hostKey: item.serverKey)?.quit(bundleID: item.appId)
+                pendingQuitItem = nil
+            }
+        } message: { item in
+            Text(L10n.text("This will quit \(item.name) on \(item.serverName). Unsaved work on the remote machine may be lost."))
+        }
+    }
+
+    private var title: String {
+        switch filter {
+        case .all: L10n.text("All Apps")
+        case .favorites: L10n.text("Favorites")
+        case .recent: L10n.text("Recent Apps")
+        case .running: L10n.text("Running Apps")
+        case .device(let key): manager.connection(hostKey: key)?.displayName ?? key
+        }
+    }
+
+    private func categoryLabel(_ category: String) -> String {
+        switch category {
+        case "all": L10n.text("All")
+        case "design": L10n.text("Design")
+        case "office": L10n.text("Office")
+        case "dev": L10n.text("Dev")
+        case "browser": L10n.text("Browser")
+        case "media": L10n.text("Media")
+        case "utility": L10n.text("Utility")
+        default: L10n.text("Other")
+        }
+    }
+
+    private func icon(for item: AppCenterItem) -> CGImage? {
+        manager.connection(hostKey: item.serverKey)?.appIcons[item.appId]
+    }
+
+    private func stopViewing(_ item: AppCenterItem) {
+        guard let conn = manager.connection(hostKey: item.serverKey) else { return }
+        for window in conn.windows where window.bundleID == item.appId && conn.openWindowIDs.contains(window.windowID) {
+            conn.stopViewing(windowID: window.windowID)
+        }
+    }
+}
+
+private struct AppCenterTile: View {
+    let item: AppCenterItem
+    let icon: CGImage?
+    let onLaunch: () -> Void
+    let onToggleFavorite: () -> Void
+    let onStopViewing: () -> Void
+    let onRequestQuit: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: onLaunch) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .top) {
+                    ZStack {
+                        if let icon {
+                            Image(decorative: icon, scale: 1)
+                                .resizable()
+                                .scaledToFit()
+                        } else {
+                            Image(systemName: "app.dashed")
+                                .font(.system(size: 32))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(width: 44, height: 44)
+                    Spacer()
+                    if item.isFavorite {
+                        Image(systemName: "star.fill")
+                            .font(.caption)
+                            .foregroundStyle(DeskMeltTheme.warning)
+                    }
+                }
+                Text(item.name)
+                    .font(.callout.weight(.semibold))
+                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    StatusDot(item.deviceOnline ? DeskMeltTheme.success : .gray.opacity(0.5))
+                    Text(item.serverName)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    if let latency = item.latencyMs {
+                        Spacer(minLength: 2)
+                        Text(verbatim: "\(Int(latency.rounded())) ms")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if item.isRunning {
+                    Text(L10n.text("Running"))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(DeskMeltTheme.success)
+                }
+            }
+            .padding(12)
+            .frame(minWidth: 148, alignment: .leading)
+            .background(.background, in: RoundedRectangle(cornerRadius: DeskMeltTheme.Radius.card))
+            .overlay(RoundedRectangle(cornerRadius: DeskMeltTheme.Radius.card).strokeBorder(DeskMeltTheme.cardBorder, lineWidth: 1))
+            .shadow(color: DeskMeltTheme.shadow.opacity(isHovered ? 0.14 : 0.06), radius: isHovered ? 8 : 3, y: isHovered ? 4 : 1)
+            .offset(y: isHovered ? -2 : 0)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(DeskMeltTheme.animation) { isHovered = hovering }
+        }
+        .contextMenu {
+            Button(L10n.text("Launch"), action: onLaunch)
+            Button(item.isFavorite ? L10n.text("Remove from Favorites") : L10n.text("Add to Favorites"), action: onToggleFavorite)
+            if item.isRunning {
+                Divider()
+                Button(L10n.text("Stop Viewing"), action: onStopViewing)
+                Button(L10n.text("Quit \(item.name)…"), role: .destructive, action: onRequestQuit)
+            }
         }
     }
 }

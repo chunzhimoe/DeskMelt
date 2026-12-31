@@ -6,6 +6,7 @@
 //! Most of it is a port of `Packages/DeskMeltKit` (`DMClient`, `DMInput`, `DMAudio`, `DMTransport`); the doc comment of
 //! each module names its Swift original, and the unit tests are the Swift tests where there are some.
 
+pub mod app_center;
 pub mod app_icon_cache;
 pub mod app_list;
 pub mod app_launch;

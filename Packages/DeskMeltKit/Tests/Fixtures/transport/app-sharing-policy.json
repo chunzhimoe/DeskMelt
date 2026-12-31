@@ -1,0 +1,246 @@
+{
+ "about": "Default-deny application sharing whitelist policy (P-app-sharing-policy): enforces whitelistOnly (default true), enabled entries (case-insensitive appId), per-device allowedDeviceIds, DevicePermissions intersection (allowView, allowLaunch, allowedAppIds), and path-traversal appId rejection. Read by Swift DMTransportTests and Rust dm-core tests.",
+ "validIdentifiers": [
+  { "appId": "com.apple.Safari", "valid": true },
+  { "appId": "com.autodesk.AutoCAD", "valid": true },
+  { "appId": "win.autocad.acad", "valid": true },
+  { "appId": "", "valid": false },
+  { "appId": "   ", "valid": false },
+  { "appId": " com.apple.Safari ", "valid": false },
+  { "appId": "../etc/passwd", "valid": false },
+  { "appId": "com.apple..evil", "valid": false },
+  { "appId": "/Applications/Safari.app", "valid": false },
+  { "appId": "C:\\Program Files\\App\\app.exe", "valid": false },
+  { "appId": "foo/bar", "valid": false },
+  { "appId": "foo\\bar", "valid": false },
+  { "appId": "bad\u0000id", "valid": false },
+  { "appId": "bad\nid", "valid": false }
+ ],
+ "cases": [
+  {
+   "name": "default-deny empty whitelist shares nothing",
+   "policy": {
+    "whitelistOnly": true,
+    "entries": []
+   },
+   "permissions": {
+    "allowView": true,
+    "allowLaunch": true,
+    "allowControl": true,
+    "allowFileTransfer": true,
+    "allowClipboard": true,
+    "allowAudio": true,
+    "inputMode": "compatible",
+    "allowedAppIds": null
+   },
+   "deviceId": "dev-mac-1",
+   "checks": [
+    { "appId": "com.apple.Safari", "appAllowed": false, "launchAllowed": false },
+    { "appId": "com.microsoft.Excel", "appAllowed": false, "launchAllowed": false }
+   ]
+  },
+  {
+   "name": "enabled entry allowed case-insensitively, disabled entry denied",
+   "policy": {
+    "whitelistOnly": true,
+    "entries": [
+     {
+      "appId": "com.autodesk.AutoCAD",
+      "displayName": "AutoCAD",
+      "version": "2024",
+      "category": "design",
+      "enabled": true,
+      "allowedDeviceIds": null
+     },
+     {
+      "appId": "com.apple.Terminal",
+      "displayName": "Terminal",
+      "version": null,
+      "category": "dev",
+      "enabled": false,
+      "allowedDeviceIds": null
+     }
+    ]
+   },
+   "permissions": {
+    "allowView": true,
+    "allowLaunch": true,
+    "allowControl": true,
+    "allowFileTransfer": true,
+    "allowClipboard": true,
+    "allowAudio": true,
+    "inputMode": "compatible",
+    "allowedAppIds": null
+   },
+   "deviceId": "dev-mac-1",
+   "checks": [
+    { "appId": "com.autodesk.AutoCAD", "appAllowed": true, "launchAllowed": true },
+    { "appId": "COM.AUTODESK.AUTOCAD", "appAllowed": true, "launchAllowed": true },
+    { "appId": "com.apple.Terminal", "appAllowed": false, "launchAllowed": false },
+    { "appId": "com.apple.Safari", "appAllowed": false, "launchAllowed": false },
+    { "appId": "../com.autodesk.AutoCAD", "appAllowed": false, "launchAllowed": false }
+   ]
+  },
+  {
+   "name": "per-device allowedDeviceIds restricts entry to named devices",
+   "policy": {
+    "whitelistOnly": true,
+    "entries": [
+     {
+      "appId": "com.solidworks.app",
+      "displayName": "SolidWorks",
+      "version": "2024",
+      "category": "design",
+      "enabled": true,
+      "allowedDeviceIds": ["dev-allowed-1", "dev-allowed-2"]
+     }
+    ]
+   },
+   "permissions": {
+    "allowView": true,
+    "allowLaunch": true,
+    "allowControl": true,
+    "allowFileTransfer": true,
+    "allowClipboard": true,
+    "allowAudio": true,
+    "inputMode": "compatible",
+    "allowedAppIds": null
+   },
+   "deviceId": "dev-allowed-1",
+   "checks": [
+    { "appId": "com.solidworks.app", "appAllowed": true, "launchAllowed": true }
+   ]
+  },
+  {
+   "name": "per-device allowedDeviceIds rejects unlisted device",
+   "policy": {
+    "whitelistOnly": true,
+    "entries": [
+     {
+      "appId": "com.solidworks.app",
+      "displayName": "SolidWorks",
+      "version": "2024",
+      "category": "design",
+      "enabled": true,
+      "allowedDeviceIds": ["dev-allowed-1"]
+     }
+    ]
+   },
+   "permissions": {
+    "allowView": true,
+    "allowLaunch": true,
+    "allowControl": true,
+    "allowFileTransfer": true,
+    "allowClipboard": true,
+    "allowAudio": true,
+    "inputMode": "compatible",
+    "allowedAppIds": null
+   },
+   "deviceId": "dev-other-2",
+   "checks": [
+    { "appId": "com.solidworks.app", "appAllowed": false, "launchAllowed": false }
+   ]
+  },
+  {
+   "name": "DevicePermissions allowLaunch false blocks launch while keeping view allowed",
+   "policy": {
+    "whitelistOnly": true,
+    "entries": [
+     {
+      "appId": "com.adobe.Photoshop",
+      "displayName": "Photoshop",
+      "version": null,
+      "category": "design",
+      "enabled": true,
+      "allowedDeviceIds": null
+     }
+    ]
+   },
+   "permissions": {
+    "allowView": true,
+    "allowLaunch": false,
+    "allowControl": false,
+    "allowFileTransfer": false,
+    "allowClipboard": false,
+    "allowAudio": true,
+    "inputMode": "read_only",
+    "allowedAppIds": null
+   },
+   "deviceId": "dev-viewer",
+   "checks": [
+    { "appId": "com.adobe.Photoshop", "appAllowed": true, "launchAllowed": false }
+   ]
+  },
+  {
+   "name": "DevicePermissions allowedAppIds intersects with whitelist",
+   "policy": {
+    "whitelistOnly": true,
+    "entries": [
+     {
+      "appId": "com.microsoft.Word",
+      "displayName": "Word",
+      "version": null,
+      "category": "office",
+      "enabled": true,
+      "allowedDeviceIds": null
+     },
+     {
+      "appId": "com.microsoft.Excel",
+      "displayName": "Excel",
+      "version": null,
+      "category": "office",
+      "enabled": true,
+      "allowedDeviceIds": null
+     }
+    ]
+   },
+   "permissions": {
+    "allowView": true,
+    "allowLaunch": true,
+    "allowControl": true,
+    "allowFileTransfer": true,
+    "allowClipboard": true,
+    "allowAudio": true,
+    "inputMode": "compatible",
+    "allowedAppIds": ["com.microsoft.Excel"]
+   },
+   "deviceId": "dev-office",
+   "checks": [
+    { "appId": "com.microsoft.Excel", "appAllowed": true, "launchAllowed": true },
+    { "appId": "com.microsoft.Word", "appAllowed": false, "launchAllowed": false }
+   ]
+  },
+  {
+   "name": "whitelistOnly false allows unlisted apps unless explicitly disabled",
+   "policy": {
+    "whitelistOnly": false,
+    "entries": [
+     {
+      "appId": "com.apple.Terminal",
+      "displayName": "Terminal",
+      "version": null,
+      "category": "dev",
+      "enabled": false,
+      "allowedDeviceIds": null
+     }
+    ]
+   },
+   "permissions": {
+    "allowView": true,
+    "allowLaunch": true,
+    "allowControl": true,
+    "allowFileTransfer": true,
+    "allowClipboard": true,
+    "allowAudio": true,
+    "inputMode": "compatible",
+    "allowedAppIds": null
+   },
+   "deviceId": "dev-mac-1",
+   "checks": [
+    { "appId": "com.apple.Safari", "appAllowed": true, "launchAllowed": true },
+    { "appId": "com.apple.Terminal", "appAllowed": false, "launchAllowed": false },
+    { "appId": "C:\\Windows\\cmd.exe", "appAllowed": false, "launchAllowed": false }
+   ]
+  }
+ ]
+}

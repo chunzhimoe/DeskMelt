@@ -5,3 +5,4 @@
 | 2026-12-31 | Phase 0 | 仓库初始化、深度架构审计、EasyTier 调研与输入隔离可行性文档 | [2026-12-31_phase0_audit.md](2026-12-31_phase0_audit.md) | `feat/easyapp` |
 | 2026-12-31 | Phase 1 | 网络层解耦、EasyTier 优先适配、CIDR 策略与多源节点发现 | [2026-12-31_phase1_easytier_network.md](2026-12-31_phase1_easytier_network.md) | `feat/easyapp` |
 | 2026-12-31 | Phase 2 | 设备身份（Ed25519）、端到端加密通道（X25519+ChaCha20-Poly1305）与服务端 RBAC | [2026-12-31_phase2_device_auth_encryption.md](2026-12-31_phase2_device_auth_encryption.md) | `feat/easyapp` |
+| 2026-12-31 | Phase 3 | 应用目录扫描（含 Win10 LTSC 2021）、默认拒绝白名单与跨设备统一 App Center | [2026-12-31_phase3_app_sharing_center.md](2026-12-31_phase3_app_sharing_center.md) | `feat/easyapp` |

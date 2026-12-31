@@ -1,5 +1,6 @@
 import AppKit
 import DMLocalization
+import DMTransport
 
 enum AppLaunchError: LocalizedError {
     case appNotAvailable(String)
@@ -12,11 +13,19 @@ enum AppLaunchError: LocalizedError {
 }
 
 enum AppLauncher {
-    /// Reopens an offered app and waits for a new shareable window, or the front existing one.
+    /// Launches an app authorized by `policy` and `permissions`, resolving its `.app` URL strictly from server-side `AppCatalog`.
     @MainActor
-    static func launch(bundleID: String) async throws -> UInt32? {
-        guard DockApps.list().contains(where: { $0.bundleID == bundleID }),
-              let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+    static func launch(
+        bundleID: String,
+        deviceId: String? = nil,
+        permissions: DevicePermissions = .fullAccess,
+        policy: AppSharingPolicy = ServerSettings.current.withLock { $0.appSharingPolicy },
+        customAppPaths: [String] = ServerSettings.current.withLock { $0.customAppPaths }
+    ) async throws -> UInt32? {
+        guard AppSharingPolicy.isValidAppIdentifier(bundleID),
+              policy.isLaunchAllowed(bundleID, deviceId: deviceId, permissions: permissions),
+              let url = AppCatalog.bundleURL(forAppID: bundleID, customPaths: customAppPaths)
+        else {
             throw AppLaunchError.appNotAvailable(bundleID)
         }
         let previousPID = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first?.processIdentifier
@@ -32,7 +41,9 @@ enum AppLauncher {
             let candidates = start.duration(to: .now) >= .seconds(1) ? new + windows.filter { before.contains($0) } : new
             for id in candidates {
                 // SCK may briefly lag behind CGWindowList after launch; try again on the next poll.
-                if (try? await WindowCatalog.window(id)) != nil { return id }
+                if (try? await WindowCatalog.window(id, policy: policy, deviceId: deviceId, permissions: permissions)) != nil {
+                    return id
+                }
             }
             try await Task.sleep(for: .milliseconds(250))
         }

@@ -6,9 +6,10 @@ import DMTheme
 import DMTransport
 import DMVideo
 import SwiftUI
+import UniformTypeIdentifiers
 
 private enum ServerSettingsPage: String, CaseIterable, SidebarSettingsPage {
-    case general, security, video, network, permissions, updates, about
+    case general, security, apps, video, network, permissions, updates, about
 
     var id: String { rawValue }
 
@@ -16,6 +17,7 @@ private enum ServerSettingsPage: String, CaseIterable, SidebarSettingsPage {
         switch self {
         case .general: L10n.text("General")
         case .security: L10n.text("Security")
+        case .apps: L10n.text("App Sharing")
         case .video: L10n.text("Video")
         case .network: L10n.text("Network")
         case .permissions: L10n.text("Permissions")
@@ -28,6 +30,7 @@ private enum ServerSettingsPage: String, CaseIterable, SidebarSettingsPage {
         switch self {
         case .general: "gearshape"
         case .security: "lock.shield"
+        case .apps: "square.grid.2x2"
         case .video: "film"
         case .network: "network"
         case .permissions: "hand.raised"
@@ -46,6 +49,7 @@ struct ServerSettingsView: View {
             switch page {
             case .general: GeneralTab(controller: controller)
             case .security: SecurityTab(controller: controller)
+            case .apps: AppSharingTab(controller: controller)
             case .video: VideoTab(settings: controller.settings)
             case .network: NetworkTab(controller: controller)
             case .permissions: PermissionsTab(controller: controller)
@@ -248,6 +252,128 @@ private struct TrustedDeviceRow: View {
                 controller.updateDevicePermissions(deviceID: device.deviceID, permissions: updated)
             }
         )
+    }
+}
+
+@MainActor
+private struct AppSharingTab: View {
+    let controller: ServerController
+    @State private var scannedApps: [ScannedApp] = []
+    @State private var searchText = ""
+
+    var body: some View {
+        let settings = controller.settings
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtered = scannedApps.filter { app in
+            query.isEmpty
+                || app.displayName.localizedCaseInsensitiveContains(query)
+                || app.appId.localizedCaseInsensitiveContains(query)
+                || app.category.localizedCaseInsensitiveContains(query)
+        }
+        let sharedCount = settings.appSharingPolicy.entries.filter(\.enabled).count
+
+        Form {
+            Section {
+                Toggle(L10n.text("Whitelist Mode (Default Deny)"), isOn: Binding(
+                    get: { settings.appSharingPolicy.whitelistOnly },
+                    set: {
+                        var updated = settings.appSharingPolicy
+                        updated.whitelistOnly = $0
+                        settings.appSharingPolicy = updated
+                    }
+                ))
+                HStack {
+                    TextField(L10n.text("Search local applications…"), text: $searchText)
+                    Button(L10n.text("Add .app…")) { addCustomApp() }
+                    Button(L10n.text("Rescan")) { reloadApps() }
+                }
+            } header: {
+                Text(L10n.text("Application Whitelist"))
+            } footer: {
+                Text(L10n.text("When Whitelist Mode is on, only checked applications are visible, launchable, or streamable to remote clients (\(sharedCount) shared)."))
+            }
+
+            Section {
+                if filtered.isEmpty {
+                    Text(L10n.text("No matching applications found.")).foregroundStyle(.secondary)
+                } else {
+                    ForEach(filtered) { app in
+                        HStack(spacing: 10) {
+                            Toggle(isOn: Binding(
+                                get: { settings.appSharingPolicy.isEnabled(app.appId) },
+                                set: { settings.setAppShared($0, app: app) }
+                            )) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(app.displayName).lineLimit(1)
+                                        if let version = app.version {
+                                            Text(verbatim: version)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Text(verbatim: app.category.uppercased())
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.secondary)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(.quaternary.opacity(0.6), in: Capsule())
+                                    }
+                                    Text(verbatim: app.appId)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .toggleStyle(.checkbox)
+                            Spacer()
+                            if app.isRunning {
+                                Text(L10n.text("Running"))
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(DeskMeltTheme.success)
+                            }
+                            if let allowed = settings.appSharingPolicy.entries.first(where: { $0.appId.lowercased() == app.appId.lowercased() })?.allowedDeviceIds {
+                                Text(L10n.text("\(allowed.count) devices"))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if app.isCustom {
+                                Button(role: .destructive) {
+                                    settings.removeCustomAppPath(app.bundleURL.path)
+                                    reloadApps()
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.borderless)
+                                .help(L10n.text("Remove custom application"))
+                            }
+                        }
+                    }
+                }
+            } header: {
+                Text(L10n.text("Installed Applications (\(filtered.count))"))
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear(perform: reloadApps)
+    }
+
+    private func reloadApps() {
+        scannedApps = AppCatalog.scanAll(customPaths: controller.settings.customAppPaths)
+    }
+
+    private func addCustomApp() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.applicationBundle]
+        if panel.runModal() == .OK, let url = panel.url {
+            controller.settings.addCustomAppPath(url.path)
+            reloadApps()
+            if let added = scannedApps.first(where: { $0.bundleURL.path == url.path }) {
+                controller.settings.setAppShared(true, app: added)
+            }
+        }
     }
 }
 

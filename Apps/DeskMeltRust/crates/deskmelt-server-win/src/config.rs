@@ -7,6 +7,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use crate::encoding::{Capabilities, CodecChoice};
+use dm_core::app_sharing_policy::AppSharingPolicy;
 use dm_core::keymap::CommandKeyMapping;
 use dm_core::network_policy::{Cidr, NetworkAccessMode, NetworkPolicy};
 use dm_protocol::{DEFAULT_SERVER_PORT, EncodingProfile, Scale};
@@ -137,6 +138,10 @@ pub struct Settings {
     pub require_encryption: bool,
     /// Allow legacy plaintext connections only from Tailscale / loopback addresses when `require_encryption` is true.
     pub allow_legacy_plaintext_on_tailscale: bool,
+    /// Server-side application sharing whitelist policy (defaults to `whitelist_only = true`, sharing nothing).
+    pub app_sharing_policy: AppSharingPolicy,
+    /// User-manually-added local `.exe` paths scanned alongside Start Menu, Desktop, and Registry apps.
+    pub custom_shared_apps: Vec<String>,
 }
 
 impl Default for Settings {
@@ -163,6 +168,8 @@ impl Default for Settings {
             easytier_cli_path: None,
             require_encryption: true,
             allow_legacy_plaintext_on_tailscale: false,
+            app_sharing_policy: AppSharingPolicy::default(),
+            custom_shared_apps: Vec::new(),
         }
     }
 }

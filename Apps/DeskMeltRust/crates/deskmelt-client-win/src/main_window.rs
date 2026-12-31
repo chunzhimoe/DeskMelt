@@ -11,6 +11,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
+use dm_client_core::app_center::{AppCenterFilter, ServerAppSnapshot};
 use dm_client_core::connection::State;
 use dm_client_core::main_navigation::{self as navigation, Direction};
 use dm_client_core::main_view::{self, AppCommand, LockKind, MenuEntry, ServerCommand, WindowCommand};
@@ -109,9 +110,40 @@ const WM_POWERBROADCAST: u32 = 0x0218;
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppCenterView {
+    All,
+    Favorites,
+    Recent,
+    Running,
+}
+
+impl AppCenterView {
+    const ALL: [Self; 4] = [Self::All, Self::Favorites, Self::Recent, Self::Running];
+
+    fn title(self) -> Text {
+        match self {
+            Self::All => main_view::ALL_APPS,
+            Self::Favorites => main_view::FAVORITES,
+            Self::Recent => main_view::RECENT,
+            Self::Running => main_view::RUNNING,
+        }
+    }
+
+    fn filter(self) -> AppCenterFilter {
+        match self {
+            Self::All => AppCenterFilter::All,
+            Self::Favorites => AppCenterFilter::Favorites,
+            Self::Recent => AppCenterFilter::Recent,
+            Self::Running => AppCenterFilter::Running,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Action {
     Select(u32),
+    SelectCenter(AppCenterView),
     SelectPeer(String),
     RefreshPeers,
     ConnectPeer(String),
@@ -121,6 +153,7 @@ enum Action {
     Settings,
     Open(u32, u32),
     Launch(u32, String),
+    ToggleFavorite(u32, String),
     Refresh(u32),
     SortWindows,
     SortApps,
@@ -153,6 +186,7 @@ impl Action {
     fn navigation(&self) -> Option<(u16, FocusArea)> {
         Some(match self {
             Self::Select(_) => (0, FocusArea::Sidebar),
+            Self::SelectCenter(_) => (2, FocusArea::Sidebar),
             Self::RefreshPeers => (4, FocusArea::Sidebar),
             Self::SelectPeer(_) => (5, FocusArea::Sidebar),
             Self::Settings => (10, FocusArea::Fixed),
@@ -165,6 +199,7 @@ impl Action {
             Self::DismissError(_) => (70, FocusArea::Detail),
             Self::SortApps => (80, FocusArea::Detail),
             Self::Launch(..) => (90, FocusArea::Apps),
+            Self::ToggleFavorite(..) => (92, FocusArea::Detail),
             Self::ChooseWidgets(_) => (95, FocusArea::Detail),
             Self::CardSize => (100, FocusArea::Detail),
             Self::SortWindows => (110, FocusArea::Detail),
@@ -370,6 +405,7 @@ struct Ui {
     formats: Formats,
     views: Vec<ServerView>,
     selected: Option<u32>,
+    selected_center: Option<AppCenterView>,
     selected_peer: Option<String>,
     discovery: Snapshot,
     /// `ClientSettings.windowBorder == .server`: the servers' colours are shown in the header.
@@ -502,6 +538,7 @@ pub fn lists_server_content() -> bool {
         let Ok(slot) = slot.try_borrow() else { return false };
         let Some(ui) = slot.as_ref() else { return false };
         ui.selected_peer.is_none()
+            && ui.selected_center.is_none()
             && ui.selected.and_then(|id| ui.views.iter().find(|view| view.id == id))
                 .is_some_and(|view| view.is_connected() && (!view.windows.is_empty() || !view.apps.is_empty()))
     })
@@ -511,7 +548,9 @@ fn update_title() {
     let data = UI.with(|slot| {
         let slot = slot.borrow();
         let ui = slot.as_ref()?;
-        let title = if let Some(host) = ui.selected_peer.as_deref() {
+        let title = if let Some(center) = ui.selected_center {
+            say(ui.language, center.title()).to_string()
+        } else if let Some(host) = ui.selected_peer.as_deref() {
             ui.discovery.peers.iter().find(|peer| peer.host == host).map_or(host, |peer| &peer.name).to_string()
         } else {
             ui.selected.and_then(|id| ui.views.iter().find(|view| view.id == id)).map_or("DeskMelt", |view| view.display_name()).to_string()
@@ -538,6 +577,7 @@ pub fn select_server_detail() {
     UI.with(|slot| {
         if let Some(ui) = slot.borrow_mut().as_mut() {
             ui.selected_peer = None;
+            ui.selected_center = None;
             ui.scroll = 0.0;
             let _ = unsafe { InvalidateRect(Some(ui.hwnd), None, false) };
         }
@@ -681,6 +721,7 @@ fn try_create(language: Language, dark: bool, is_visible: bool) -> Result<()> {
             formats,
             views: Vec::new(),
             selected: None,
+            selected_center: None,
             selected_peer: None,
             discovery: Snapshot::default(),
             shows_server_colour: false,
@@ -1312,7 +1353,7 @@ fn state_colour(p: &Painter, state: &State) -> D2D1_COLOR_F {
     }
 }
 
-fn paint_sidebar(p: &mut Painter, views: &[ServerView], selected: Option<u32>, discovery: &Snapshot, selected_peer: Option<&str>, height: f32, scroll: f32) {
+fn paint_sidebar(p: &mut Painter, views: &[ServerView], selected: Option<u32>, selected_center: Option<AppCenterView>, discovery: &Snapshot, selected_peer: Option<&str>, height: f32, scroll: f32) {
     let language = p.language;
     let layout = SIDEBAR.with(|cell| cell.get());
     let side = layout.effective();
@@ -1329,8 +1370,9 @@ fn paint_sidebar(p: &mut Painter, views: &[ServerView], selected: Option<u32>, d
     let area = Rect::new(0.0, ROWS_TOP, side, (height - ROWS_BOTTOM_MARGIN - ROWS_TOP).max(0.0));
     let saved: Vec<_> = views.iter().filter(|view| view.is_saved).map(|view| view.host.as_str()).collect();
     let peers = discovery.sidebar(&saved);
+    let center_section_height = 44.0 + AppCenterView::ALL.len() as f32 * PEER_STRIDE;
     let message_height = if discovery.message.is_some() { 84.0 } else { 0.0 };
-    p.sidebar_max = (views.len() as f32 * ROW_STRIDE + 48.0 + peers.len() as f32 * PEER_STRIDE + message_height - area.h).max(0.0);
+    p.sidebar_max = (views.len() as f32 * ROW_STRIDE + center_section_height + 48.0 + peers.len() as f32 * PEER_STRIDE + message_height - area.h).max(0.0);
     let scroll = scroll.clamp(0.0, p.sidebar_max);
     p.begin_clip(area);
     for (index, view) in views.iter().enumerate() {
@@ -1338,18 +1380,23 @@ fn paint_sidebar(p: &mut Painter, views: &[ServerView], selected: Option<u32>, d
         let hovered = p.hit(row, Action::Select(view.id));
         // A right click on the row offers the server's menu; the left click is the `Select` above.
         p.hit(row, Action::ServerMenu(view.id));
-        let selected = selected == Some(view.id);
-        if selected {
+        let is_selected = selected == Some(view.id);
+        if is_selected {
             p.fill(row, 8.0, p.palette.selection);
         } else if hovered {
             p.fill(row, 8.0, p.palette.hover);
             if p.high_contrast { p.outline(row, 8.0, p.palette.text, 1.0); }
         }
-        let ink = if selected { p.palette.selection_text } else { p.palette.text };
-        let secondary = if selected && p.high_contrast { ink } else { p.palette.secondary };
+        let ink = if is_selected { p.palette.selection_text } else { p.palette.text };
+        let secondary = if is_selected && p.high_contrast { ink } else { p.palette.secondary };
         p.server_icon(Rect::new(row.x + 8.0, row.y + 8.0, 28.0, 28.0), view.platform);
         p.text(view.display_name(), Rect::new(row.x + 44.0, row.y + 4.0, row.w - 44.0 - 24.0, 20.0), &p.formats.bold, ink);
-        p.text(&format!("{}:{}", view.host, view.port), Rect::new(row.x + 44.0, row.y + 23.0, row.w - 44.0 - 24.0, 16.0), &p.formats.small, secondary);
+        let subtitle = match view.latency_ms.filter(|ms| ms.is_finite() && *ms >= 0.0) {
+            Some(ms) if ms < 1.0 => format!("{}:{} · <1 ms", view.host, view.port),
+            Some(ms) => format!("{}:{} · {:.0} ms", view.host, view.port, ms.round()),
+            None => format!("{}:{}", view.host, view.port),
+        };
+        p.text(&subtitle, Rect::new(row.x + 44.0, row.y + 23.0, row.w - 44.0 - 24.0, 16.0), &p.formats.small, secondary);
         // The state: a dot, or a padlock while the screen of the server is locked.
         if view.is_connected() && view.lock == Some(LockKind::ScreenLocked) {
             p.glyph_lock(Rect::new(row.x + row.w - 22.0, row.y + 15.0, 12.0, 14.0), if p.high_contrast { ink } else { p.palette.warning });
@@ -1357,7 +1404,31 @@ fn paint_sidebar(p: &mut Painter, views: &[ServerView], selected: Option<u32>, d
             p.dot(row.x + row.w - 16.0, row.y + 22.0, 4.0, if p.high_contrast { ink } else { state_colour(p, &view.state) });
         }
     }
-    let tailnet_y = ROWS_TOP + views.len() as f32 * ROW_STRIDE + 12.0 - scroll;
+    // Unified Remote App Center section (All Apps, Favorites, Recent, Running)
+    let center_y = ROWS_TOP + views.len() as f32 * ROW_STRIDE + 12.0 - scroll;
+    p.text(say(language, main_view::APP_CENTER), Rect::new(20.0, center_y, (side - 40.0).max(0.0), 24.0), &p.formats.heading, p.palette.secondary);
+    for (index, center_view) in AppCenterView::ALL.iter().copied().enumerate() {
+        let row = Rect::new(8.0, center_y + 30.0 + index as f32 * PEER_STRIDE, side - 16.0, PEER_ROW_HEIGHT);
+        let hovered = p.hit(row, Action::SelectCenter(center_view));
+        let is_selected = selected_center == Some(center_view);
+        if is_selected {
+            p.fill(row, 8.0, p.palette.selection);
+        } else if hovered {
+            p.fill(row, 8.0, p.palette.hover);
+            if p.high_contrast { p.outline(row, 8.0, p.palette.text, 1.0); }
+        }
+        let ink = if is_selected { p.palette.selection_text } else { p.palette.text };
+        let badge_ink = if is_selected && p.high_contrast { ink } else { p.palette.brand };
+        let glyph = match center_view {
+            AppCenterView::All => "⊞",
+            AppCenterView::Favorites => "★",
+            AppCenterView::Recent => "◷",
+            AppCenterView::Running => "●",
+        };
+        p.text(glyph, Rect::new(row.x + 10.0, row.y + 6.0, 20.0, 20.0), &p.formats.centered, badge_ink);
+        p.text(say(language, center_view.title()), Rect::new(row.x + 36.0, row.y + 6.0, (row.w - 44.0).max(0.0), 20.0), &p.formats.body, ink);
+    }
+    let tailnet_y = center_y + center_section_height;
     p.text(say(language, main_view::TAILNET), Rect::new(20.0, tailnet_y, 160.0, 24.0), &p.formats.heading, p.palette.secondary);
     let refresh = Rect::new(side - 48.0, tailnet_y - 3.0, 28.0, 28.0);
     if discovery.is_refreshing {
@@ -1712,6 +1783,124 @@ fn paint_window_cards(p: &mut Painter, view: &ServerView, windows: &[&WindowInfo
     y + rows as f32 * (card_height + 20.0)
 }
 
+fn paint_app_center(
+    p: &mut Painter,
+    center_view: AppCenterView,
+    views: &[ServerView],
+    search: &main_view::CatalogSearch,
+    width: f32,
+    scroll: f32,
+) -> f32 {
+    let language = p.language;
+    let left = sidebar_width() + 24.0;
+    let content_width = (width - left - 24.0).max(200.0);
+    let mut y = SEARCH_ROW_HEIGHT + 24.0 - scroll;
+
+    let snapshots: Vec<ServerAppSnapshot> = views
+        .iter()
+        .map(|view| ServerAppSnapshot {
+            server_id_local: view.id,
+            server_host: view.host.clone(),
+            server_port: view.port,
+            server_name: view.display_name().to_string(),
+            server_platform: view.platform,
+            device_online: view.is_connected(),
+            latency_ms: view.latency_ms,
+            apps: view.apps.clone(),
+        })
+        .collect();
+    let store = app::app_center_store();
+    let all_entries = store.build_entries(&snapshots);
+    let filtered = store.query(&all_entries, &center_view.filter(), None, search.text());
+
+    let heading = format!("{} ({})", say(language, center_view.title()), filtered.len());
+    p.text(&heading, Rect::new(left, y, content_width, 30.0), &p.formats.title, p.palette.text);
+    y += 42.0;
+
+    if filtered.is_empty() {
+        if !search.text().is_empty() {
+            y = paint_no_search_results(p, search.text(), left, y, content_width);
+        } else {
+            let cx = left + content_width / 2.0;
+            p.glyph_stack(Rect::new(cx - 24.0, y + 20.0, 48.0, 48.0), with_alpha(p.palette.secondary, 0.7));
+            p.text(say(language, main_view::NO_SHARED_APPS), Rect::new(left, y + 78.0, content_width, 26.0), &p.formats.heading_centered, p.palette.text);
+            let hint_w = content_width.min(420.0);
+            p.text(say(language, main_view::NO_SHARED_APPS_HINT), Rect::new(cx - hint_w / 2.0, y + 108.0, hint_w, 44.0), &p.formats.wrap_centered, p.palette.secondary);
+            y += 170.0;
+        }
+        return y + 24.0 + scroll;
+    }
+
+    let (columns, card_w) = main_view::card_columns(content_width, 1.0);
+    let card_h = 112.0;
+    for (index, entry) in filtered.iter().enumerate() {
+        let col = index % columns;
+        let row = index / columns;
+        let base = Rect::new(
+            left + col as f32 * (card_w + main_view::CARD_GAP),
+            y + row as f32 * (card_h + 16.0),
+            card_w,
+            card_h,
+        );
+        let view = views.iter().find(|v| v.id == entry.server_id_local);
+        let is_launching = view.is_some_and(|v| v.launching.contains(&entry.app_id));
+        if !is_launching {
+            p.hit(base, Action::Launch(entry.server_id_local, entry.app_id.clone()));
+        }
+        p.hit(base, Action::AppMenu(entry.server_id_local, entry.app_id.clone()));
+
+        let star_rect = Rect::new(base.x + base.w - 34.0, base.y + 8.0, 26.0, 26.0);
+        let star_hovered = p.hit(star_rect, Action::ToggleFavorite(entry.server_id_local, entry.app_id.clone()));
+
+        let card = if p.over(base) && !star_hovered { base.shifted(-3.0) } else { base };
+        p.fill(card, CARD_RADIUS, p.palette.card);
+        p.outline(card, CARD_RADIUS, if p.over(base) { p.palette.brand } else { p.palette.border }, 1.0);
+        p.tip(base, main_view::launch_tip(language, &entry.name));
+
+        let icon = Rect::new(card.x + 14.0, card.y + 18.0, 48.0, 48.0);
+        let bitmap = view
+            .and_then(|v| v.icons.get(&entry.app_id))
+            .and_then(|png| p.bitmap((entry.server_id_local, hash(entry.app_id.as_bytes()) as u32, true), png));
+        match bitmap {
+            Some(bitmap) => p.picture(&bitmap, icon),
+            None => p.outline(icon.inset(6.0), 10.0, with_alpha(p.palette.secondary, 0.6), 1.5),
+        }
+        if is_launching {
+            let (cx, cy) = icon.center();
+            p.spinner(cx, cy, 9.0, p.palette.secondary);
+        }
+
+        let text_x = card.x + 74.0;
+        let text_w = (card.w - 112.0).max(20.0);
+        p.text(&entry.name, Rect::new(text_x, card.y + 18.0, text_w, 22.0), &p.formats.bold, p.palette.text);
+
+        let host_line = match entry.latency_ms.filter(|ms| ms.is_finite() && *ms >= 0.0) {
+            Some(ms) if ms < 1.0 => format!("{} · <1 ms", entry.server_name),
+            Some(ms) => format!("{} · {:.0} ms", entry.server_name, ms.round()),
+            None => entry.server_name.clone(),
+        };
+        let dot_color = if entry.device_online { p.palette.success } else { p.palette.secondary };
+        p.dot(text_x + 4.0, card.y + 52.0, 3.5, dot_color);
+        p.text(&host_line, Rect::new(text_x + 14.0, card.y + 44.0, (text_w - 14.0).max(16.0), 18.0), &p.formats.small, p.palette.secondary);
+
+        if entry.is_running {
+            p.dot(text_x + 4.0, card.y + 76.0, 3.5, p.palette.brand);
+            p.text(say(language, main_view::RUNNING), Rect::new(text_x + 14.0, card.y + 68.0, (text_w - 14.0).max(16.0), 18.0), &p.formats.small, p.palette.brand);
+        }
+
+        let star_char = if entry.is_favorite { "★" } else { "☆" };
+        let star_color = if entry.is_favorite { p.palette.warning } else { p.palette.secondary };
+        let star_draw = if p.over(base) && !star_hovered { star_rect.shifted(-3.0) } else { star_rect };
+        if star_hovered {
+            p.fill(star_draw, 6.0, p.palette.hover);
+        }
+        p.text(star_char, star_draw, &p.formats.centered, star_color);
+    }
+
+    let rows = filtered.len().div_ceil(columns);
+    y + rows as f32 * (card_h + 16.0) + 24.0 + scroll
+}
+
 fn paint_detail(p: &mut Painter, view: Option<&ServerView>, search: &main_view::CatalogSearch, shows_server_colour: bool, width: f32, scroll: f32) -> f32 {
     let left = sidebar_width() + 24.0;
     let content_width = (width - left - 24.0).max(200.0);
@@ -1811,8 +2000,9 @@ fn paint(ui: &mut Ui) {
         target.Clear(Some(&if ui.mica { color(0.0, 0.0, 0.0, 0.0) } else { palette.background }));
     }
     let selected_peer = ui.selected_peer.clone();
+    let selected_center = ui.selected_center;
     let discovery = ui.discovery.clone();
-    let selected_view = ui.selected.filter(|_| selected_peer.is_none()).and_then(|id| ui.views.iter().find(|view| view.id == id)).cloned();
+    let selected_view = ui.selected.filter(|_| selected_peer.is_none() && selected_center.is_none()).and_then(|id| ui.views.iter().find(|view| view.id == id)).cloned();
     let views = ui.views.clone();
     let (selected, scroll, sidebar_scroll, shows_server_colour) = (ui.selected, ui.scroll, ui.sidebar_scroll, ui.shows_server_colour);
     let mut content_height: f32 = 0.0;
@@ -1852,7 +2042,8 @@ fn paint(ui: &mut Ui) {
         // The detail first, so that the sidebar (drawn over its left edge, as it is opaque) wins the hits of its own area:
         // hits are taken from the end of the list.
         painter.settings_gear(settings_gear_rect(width));
-        if selected_view.is_some() {
+        let has_searchable_detail = selected_view.is_some() || selected_center.is_some();
+        if has_searchable_detail {
             let pill = search_field_rect(width);
             painter.focusable(pill, &Action::Search);
             painter.search_pill(pill, !search.text().is_empty(), search_has_focus);
@@ -1861,18 +2052,20 @@ fn paint(ui: &mut Ui) {
             painter.viewport = Rect::new(sidebar_width(), SEARCH_ROW_HEIGHT, width - sidebar_width(), (height - SEARCH_ROW_HEIGHT).max(0.0));
             unsafe { target.PushAxisAlignedClip(&painter.viewport.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
         }
-        if let Some(host) = selected_peer.as_deref() {
+        if let Some(center_view) = selected_center {
+            content_height = content_height.max(paint_app_center(&mut painter, center_view, &views, &search, width, scroll));
+        } else if let Some(host) = selected_peer.as_deref() {
             let peer = discovery.peers.iter().find(|peer| peer.host == host);
             paint_peer_detail(&mut painter, peer, host, width);
         } else {
             content_height = content_height.max(paint_detail(&mut painter, selected_view.as_ref(), &search, shows_server_colour, width, scroll));
         }
         ui.card_slider_rect = painter.card_slider_rect.filter(|rect| rect.y >= SEARCH_ROW_HEIGHT && rect.y + rect.h <= height);
-        if selected_view.is_some() {
+        if has_searchable_detail {
             unsafe { target.PopAxisAlignedClip() };
         }
         painter.viewport = Rect::new(0.0, 0.0, sidebar_width(), height);
-        paint_sidebar(&mut painter, &views, selected.filter(|_| selected_peer.is_none()), &discovery, selected_peer.as_deref(), height, sidebar_scroll);
+        paint_sidebar(&mut painter, &views, selected.filter(|_| selected_peer.is_none() && selected_center.is_none()), selected_center, &discovery, selected_peer.as_deref(), height, sidebar_scroll);
         if shows_focus
             && let Some(item) = painter.navigation.iter().find(|item| Some(&item.item.target) == focus_action.as_ref()).cloned()
             && !matches!(item.item.target, Action::Search)
@@ -2085,7 +2278,7 @@ fn make_search_font(scale: f32) -> HFONT {
 /// Move/show native children only after releasing UI/APP; the controls can synchronously call their parent.
 fn update_search_field() {
     let data = UI.with(|slot| slot.borrow().as_ref().map(|ui| (ui.hwnd, ui.search, ui.scale,
-        ui.selected_peer.is_none() && ui.selected.is_some_and(|id| ui.views.iter().any(|view| view.id == id)))));
+        ui.selected_center.is_some() || (ui.selected_peer.is_none() && ui.selected.is_some_and(|id| ui.views.iter().any(|view| view.id == id))))));
     let Some((window, field, scale, has_server)) = data else { return };
     let mut client = RECT::default();
     let has_bounds = unsafe { GetClientRect(window, &mut client) }.is_ok();
@@ -2539,10 +2732,23 @@ pub fn handle_message(message: &MSG) -> bool {
 fn act(action: Action) {
     match action {
         Action::Select(id) => { select_server_detail(); app::select(id); }
+        Action::SelectCenter(center_view) => {
+            UI.with(|slot| {
+                if let Some(ui) = slot.borrow_mut().as_mut() {
+                    ui.selected_center = Some(center_view);
+                    ui.selected_peer = None;
+                    ui.scroll = 0.0;
+                    ui.hits.clear();
+                    let _ = unsafe { InvalidateRect(Some(ui.hwnd), None, false) };
+                }
+            });
+            update_title();
+        }
         Action::SelectPeer(host) => {
             UI.with(|slot| {
                 if let Some(ui) = slot.borrow_mut().as_mut() {
                     ui.selected_peer = Some(host);
+                    ui.selected_center = None;
                     ui.scroll = 0.0;
                     ui.hits.clear();
                     let _ = unsafe { InvalidateRect(Some(ui.hwnd), None, false) };
@@ -2562,6 +2768,7 @@ fn act(action: Action) {
         Action::Settings => crate::settings_window::show(),
         Action::Open(id, window_id) => open_window(id, window_id),
         Action::Launch(id, bundle_id) => app::launch_app(id, bundle_id),
+        Action::ToggleFavorite(id, bundle_id) => app::toggle_favorite_app(id, &bundle_id),
         Action::Refresh(id) => app::refresh(id),
         Action::SortWindows => show_sort_menu(),
         Action::SortApps => show_app_sort_menu(),
@@ -2777,19 +2984,26 @@ fn show_window_menu(window: HWND, id: u32, window_id: u32, lparam: LPARAM) {
         Some(WindowCommand::CloseRemote) => app::close_remote(id, window_id),
         Some(WindowCommand::QuitApp) => {
             if let Some(bundle_id) = info.bundle_id {
-                app::quit_app(id, bundle_id);
+                app::confirm_and_quit_app(window, id, bundle_id, &info.app_name);
             }
         }
         None => {}
     }
 }
 
-/// An app's tile: open it, or quit it while it runs.
+/// An app's tile: open it, favorite/unfavorite it, stop viewing open windows, or quit it (with confirmation) while it runs.
 fn show_app_menu(window: HWND, id: u32, bundle_id: &str, lparam: LPARAM) {
-    let Some(app_info) = view_of(id, |view| view.apps.iter().find(|app| app.bundle_id == bundle_id).map(|app| (app.name.clone(), app.is_running))).flatten() else { return };
-    match pop_up(window, lparam, &main_view::app_menu(app_info.1, &app_info.0, language())) {
+    let Some((app_name, is_running, has_open_windows)) = view_of(id, |view| {
+        let app = view.apps.iter().find(|app| app.bundle_id == bundle_id)?;
+        let has_open = view.windows.iter().any(|w| w.bundle_id.as_deref() == Some(bundle_id) && view.open.contains(&w.window_id));
+        Some((app.name.clone(), app.is_running, has_open))
+    }).flatten() else { return };
+    let is_favorite = app::is_favorite_app(id, bundle_id);
+    match pop_up(window, lparam, &main_view::app_center_menu(is_running, is_favorite, has_open_windows, &app_name, language())) {
         Some(AppCommand::Open) => app::launch_app(id, bundle_id.to_string()),
-        Some(AppCommand::Quit) => app::quit_app(id, bundle_id.to_string()),
+        Some(AppCommand::ToggleFavorite) => app::toggle_favorite_app(id, bundle_id),
+        Some(AppCommand::StopViewing) => app::stop_viewing_app(id, bundle_id),
+        Some(AppCommand::Quit) => app::confirm_and_quit_app(window, id, bundle_id.to_string(), &app_name),
         None => {}
     }
 }
@@ -3151,7 +3365,7 @@ mod tests {
                 LaunchableApp { bundle_id: "editor".into(), name: "Editor".into(), is_running: false, is_in_dock: true, modified_at: None },
                 LaunchableApp { bundle_id: "notes".into(), name: "メモ".into(), is_running: false, is_in_dock: true, modified_at: None },
             ], icons: HashMap::new(), open: BTreeSet::new(), launching: BTreeSet::new(), error: None, is_loading_windows: false, lock: None,
-            can_unlock: false, is_saved: false, has_saved_code: true, widgets: None,
+            can_unlock: false, is_saved: false, has_saved_code: true, widgets: None, latency_ms: None,
         }
     }
 
@@ -3338,7 +3552,7 @@ mod tests {
                 assert_eq!(apps, ["editor"]);
                 assert_eq!(ui.views[0].windows.len(), 3);
                 assert_eq!(ui.views[0].apps.len(), 2);
-                assert!(ui.hits.iter().all(|(rect, action)| matches!(action, Action::Select(_) | Action::ServerMenu(_) | Action::Settings | Action::AddServer | Action::ToggleSidebar | Action::ClearSearch) || rect.y >= SEARCH_ROW_HEIGHT));
+                assert!(ui.hits.iter().all(|(rect, action)| matches!(action, Action::Select(_) | Action::SelectCenter(_) | Action::ServerMenu(_) | Action::Settings | Action::AddServer | Action::ToggleSidebar | Action::ClearSearch) || rect.y >= SEARCH_ROW_HEIGHT));
                 ui.scroll = 200.0;
             });
             update_search_field();

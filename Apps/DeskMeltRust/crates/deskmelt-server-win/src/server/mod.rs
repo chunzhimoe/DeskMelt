@@ -358,8 +358,9 @@ pub(crate) mod integration_tests {
         let settings_path = std::env::temp_dir().join(format!("deskmelt-test-{}", Uuid::new_v4()));
         let trusted_devices_path = config::trusted_devices_path(&settings_path);
         let mut settings = Settings::default();
-        // Existing loopback unit tests speak plaintext directly; encrypted sessions are covered in dedicated tests.
+        // Existing loopback unit tests speak plaintext directly; encrypted sessions & default-deny are covered in dedicated tests.
         settings.require_encryption = false;
+        settings.app_sharing_policy.whitelist_only = false;
         Arc::new(Server {
             encoding_capabilities: crate::encoding::Capabilities {
                 gpu_name: None,

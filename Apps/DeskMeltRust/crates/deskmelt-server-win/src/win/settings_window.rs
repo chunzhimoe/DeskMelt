@@ -44,7 +44,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
-    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH, ShellExecuteW,
+    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+    ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
@@ -55,7 +56,8 @@ use super::settings_d2d::{
     measure_wrapped_height, with_alpha,
 };
 use super::elevated_control::{self, Control};
-use super::{notifications, pairing_qr, pairing_short_code, startup, tray, vigem};
+use super::{apps, notifications, pairing_qr, pairing_short_code, startup, tray, vigem};
+use crate::app_catalog::CatalogApp;
 use crate::config::CommandKey;
 use crate::encoding::CodecChoice;
 use crate::localization::text;
@@ -89,6 +91,7 @@ const WM_REFRESH_APPEARANCE: u32 = WM_APP + 6;
 const WM_SYSTEM_PROBE: u32 = WM_APP + 7;
 const WM_NOTIFICATION_ACCESS: u32 = WM_APP + 8;
 const WM_ELEVATED_CONTROL: u32 = WM_APP + 9;
+const WM_APPS_SCANNED: u32 = WM_APP + 10;
 const EM_SETCUEBANNER: u32 = 0x1501;
 const ABOUT_ICON_SIZE: f32 = 64.0;
 const ABOUT_TOP_MARGIN: f32 = 16.0;
@@ -97,14 +100,19 @@ const ABOUT_TOP_MARGIN: f32 = 16.0;
 const PAGES: &[(&str, &str)] = &[
     ("settings.general", "\u{E713}"),
     ("settings.security", "\u{E72E}"),
+    ("settings.app_sharing", "\u{E71D}"),
     ("settings.video", "\u{E714}"),
     ("settings.network", "\u{E774}"),
     ("settings.permissions", "\u{E8D7}"),
     ("settings.updates", "\u{E895}"),
     ("settings.about", "\u{E946}"),
 ];
-const UPDATES_PAGE: usize = 5;
-const ABOUT_PAGE: usize = 6;
+const APP_SHARING_PAGE: usize = 2;
+const VIDEO_PAGE: usize = 3;
+const NETWORK_PAGE: usize = 4;
+const PERMISSIONS_PAGE: usize = 5;
+const UPDATES_PAGE: usize = 6;
+const ABOUT_PAGE: usize = 7;
 
 /// The pages the sidebar shows, as indices of `PAGES`. Only an installed copy updates itself.
 fn visible_pages() -> Vec<usize> {
@@ -127,6 +135,10 @@ enum Action {
     ToggleDeviceControl(String),
     RevokeDevice(String),
     DeleteDevice(String),
+    ToggleWhitelistOnly,
+    AddCustomExecutable,
+    RefreshCatalogApps,
+    ToggleSharedApp(String),
     ToggleAllowUsers,
     ToggleAllowFiles,
     ChooseFolder,
@@ -213,6 +225,9 @@ struct State {
     tailscale_status: Option<dm_win::tailscale::ProbeStatus>,
     easytier_status: Option<dm_win::easytier::ProbeStatus>,
     probe_in_flight: bool,
+    discovered_apps: Vec<CatalogApp>,
+    apps_scan_in_flight: bool,
+    apps_scanned: bool,
     sysinfo_copied: bool,
     last_update_check: Option<u64>,
     saving: bool,
@@ -243,6 +258,32 @@ struct SystemProbeResult {
 
 static PROBE_RESULT: Mutex<Option<SystemProbeResult>> = Mutex::new(None);
 static NOTIFICATION_RESULT: Mutex<Option<notifications::Access>> = Mutex::new(None);
+static SCANNED_APPS_RESULT: Mutex<Option<Vec<CatalogApp>>> = Mutex::new(None);
+
+fn spawn_apps_scan(hwnd: HWND) {
+    let params = WINDOW.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let state = slot.as_mut()?;
+        if state.apps_scan_in_flight {
+            return None;
+        }
+        state.apps_scan_in_flight = true;
+        let custom = state.server.settings.read().unwrap().custom_shared_apps.clone();
+        let server = state.server.clone();
+        Some((server, custom))
+    });
+    let Some((server, custom)) = params else { return };
+    let raw_hwnd = hwnd.0 as isize;
+    let _ = std::thread::Builder::new().name("settings-apps-scan".into()).spawn(move || {
+        let _mta = crate::win::runtime::Mta::new();
+        let windows = server.registry.lock().unwrap().list();
+        let catalog = apps::scan_catalog(&custom, &windows);
+        *SCANNED_APPS_RESULT.lock().unwrap() = Some(catalog);
+        unsafe {
+            let _ = PostMessageW(Some(HWND(raw_hwnd as *mut _)), WM_APPS_SCANNED, WPARAM(0), LPARAM(0));
+        }
+    });
+}
 
 fn spawn_system_probe(hwnd: HWND) {
     let config = WINDOW.with(|slot| {
@@ -688,6 +729,9 @@ fn create(server: Arc<Server>) -> Result<()> {
         tailscale_status: None,
         easytier_status: None,
         probe_in_flight: false,
+        discovered_apps: Vec::new(),
+        apps_scan_in_flight: false,
+        apps_scanned: false,
         sysinfo_copied: false,
         last_update_check: updater::last_check(),
         saving: false,
@@ -908,7 +952,12 @@ fn measure_page_height(state: &State, page: usize) -> f32 {
                 + (48.0 + 76.0) + 6.0 + n3 + SECTION_GAP
                 + 48.0 + 6.0 + n4 + SECTION_GAP;
         }
-        2 => {
+        APP_SHARING_PAGE => {
+            let n1 = measure_wrapped_height(w, &f.note, &text("settings.whitelist_note", &[]), CONTENT_WIDTH - 8.0);
+            let rows = state.discovered_apps.len().max(1) as f32;
+            y += 96.0 + 6.0 + n1 + SECTION_GAP + rows * 44.0 + SECTION_GAP;
+        }
+        VIDEO_PAGE => {
             // Video
             let n1 = measure_wrapped_height(w, &f.note, &text("settings.video_note", &[]), CONTENT_WIDTH - 8.0);
             // Two rows (Codec, Maximum Frame Rate), as `paint` draws them.
@@ -918,13 +967,13 @@ fn measure_page_height(state: &State, page: usize) -> f32 {
                 y += n2 + SECTION_GAP;
             }
         }
-        3 => {
+        NETWORK_PAGE => {
             // Network: Mode, optional Allow Tailscale, Bind Address, Allowed CIDRs, Port, Status + Settings Folder
             let n1 = measure_wrapped_height(w, &f.note, &state.network_note_text, CONTENT_WIDTH - 8.0);
             let rows = if state.network_access_mode == NetworkAccessMode::EasyTier { 6.0 } else { 5.0 };
             y += 48.0 * rows + 6.0 + n1 + SECTION_GAP + 48.0 + SECTION_GAP;
         }
-        4 => {
+        PERMISSIONS_PAGE => {
             // Permissions
             let c1 = measure_wrapped_height(w, &f.note, &text("settings.capture_note", &[]), SECTION_INNER_WIDTH - 110.0);
             let n_notif = measure_wrapped_height(w, &f.note, &text("settings.notification_access_note", &[]), SECTION_INNER_WIDTH - 110.0);
@@ -1247,6 +1296,13 @@ fn paint(state: &mut State) -> EditRects {
     let require_encryption = state.require_encryption;
     let allow_legacy_plaintext = state.allow_legacy_plaintext_on_tailscale;
     let trusted_devices = if active_page == 1 { state.server.trusted_device_list() } else { Vec::new() };
+    let sharing_policy = if active_page == APP_SHARING_PAGE {
+        state.server.settings.read().unwrap().app_sharing_policy.clone()
+    } else {
+        dm_core::app_sharing_policy::AppSharingPolicy::default()
+    };
+    let discovered_apps = if active_page == APP_SHARING_PAGE { state.discovered_apps.clone() } else { Vec::new() };
+    let apps_scanning = state.apps_scan_in_flight;
     let copied_recently = state.copied_recently;
     let allows_other_users = state.allows_other_users;
     let allows_file_transfer = state.allows_file_transfer;
@@ -1535,7 +1591,67 @@ fn paint(state: &mut State) -> EditRects {
                 ctx.c.text(&n_note, Rect::new(left + 4.0, y, CONTENT_WIDTH - 8.0, nnh), &ctx.c.formats.note, ctx.c.palette.secondary);
                 y += nnh + SECTION_GAP;
             }
-            2 => {
+            APP_SHARING_PAGE => {
+                // App Sharing: Whitelist-only toggle + Add Executable / Refresh controls + Discovered Apps list
+                let row_h = 48.0;
+                ctx.section_card(Rect::new(left, y, CONTENT_WIDTH, row_h * 2.0));
+                ctx.draw_checkbox(
+                    Rect::new(inner_x, y + SECTION_ROW_PAD_Y, inner_w, CONTROL_HEIGHT),
+                    &text("settings.whitelist_only", &[]),
+                    sharing_policy.whitelist_only,
+                    true,
+                    Action::ToggleWhitelistOnly,
+                );
+                ctx.c.line((inner_x, y + row_h), (inner_x + inner_w, y + row_h), ctx.c.palette.divider, 1.0);
+                let btn_y = y + row_h + (row_h - CONTROL_HEIGHT) / 2.0;
+                let add_label = text("settings.add_executable", &[]);
+                let add_w = ctx.fit_button_width(&add_label);
+                ctx.draw_button(Rect::new(inner_x, btn_y, add_w, CONTROL_HEIGHT), &add_label, Action::AddCustomExecutable, true, false);
+                let ref_label = text("settings.refresh_apps", &[]);
+                let ref_w = ctx.fit_button_width(&ref_label);
+                ctx.draw_button(Rect::new(inner_x + add_w + 8.0, btn_y, ref_w, CONTROL_HEIGHT), &ref_label, Action::RefreshCatalogApps, !apps_scanning, false);
+                y += row_h * 2.0 + 6.0;
+
+                let w_note = text("settings.whitelist_note", &[]);
+                let wh = measure_wrapped_height(ctx.c.write, &ctx.c.formats.note, &w_note, CONTENT_WIDTH - 8.0);
+                ctx.c.text(&w_note, Rect::new(left + 4.0, y, CONTENT_WIDTH - 8.0, wh), &ctx.c.formats.note, ctx.c.palette.secondary);
+                y += wh + SECTION_GAP;
+
+                if apps_scanning && discovered_apps.is_empty() {
+                    ctx.section_card(Rect::new(left, y, CONTENT_WIDTH, row_h));
+                    ctx.c.text(&text("settings.scanning_apps", &[]), Rect::new(inner_x, y, inner_w, row_h), &ctx.c.formats.body_vcenter, ctx.c.palette.secondary);
+                    y += row_h + SECTION_GAP;
+                } else if discovered_apps.is_empty() {
+                    ctx.section_card(Rect::new(left, y, CONTENT_WIDTH, row_h));
+                    ctx.c.text(&text("settings.no_discovered_apps", &[]), Rect::new(inner_x, y, inner_w, row_h), &ctx.c.formats.note, ctx.c.palette.secondary);
+                    y += row_h + SECTION_GAP;
+                } else {
+                    let item_h = 44.0;
+                    let card_h = discovered_apps.len() as f32 * item_h;
+                    ctx.section_card(Rect::new(left, y, CONTENT_WIDTH, card_h));
+                    for (idx, app) in discovered_apps.iter().enumerate() {
+                        let ry = y + idx as f32 * item_h;
+                        if idx > 0 {
+                            ctx.c.line((inner_x, ry), (inner_x + inner_w, ry), ctx.c.palette.divider, 1.0);
+                        }
+                        let enabled = sharing_policy.find_entry(&app.app_id).is_some_and(|e| e.enabled);
+                        let label = if let Some(ver) = app.version.as_deref() {
+                            format!("{} ({}) · {}", app.display_name, ver, app.category)
+                        } else {
+                            format!("{} · {}", app.display_name, app.category)
+                        };
+                        ctx.draw_checkbox(
+                            Rect::new(inner_x, ry + (item_h - CONTROL_HEIGHT) / 2.0, inner_w, CONTROL_HEIGHT),
+                            &label,
+                            enabled,
+                            true,
+                            Action::ToggleSharedApp(app.app_id.clone()),
+                        );
+                    }
+                    y += card_h + SECTION_GAP;
+                }
+            }
+            VIDEO_PAGE => {
                 // Video: single grouped card (Codec, Maximum Frame Rate). No resolution row: the server chooses its capture scale
                 // steps itself (W-124), so there is nothing to choose (the Mac server has a choice).
                 let row_h = 48.0;
@@ -1570,7 +1686,7 @@ fn paint(state: &mut State) -> EditRects {
                     y += hh + SECTION_GAP;
                 }
             }
-            3 => {
+            NETWORK_PAGE => {
                 // Network: Card 1 (Network Mode, optional Also Allow Tailscale, Bind Address, Allowed CIDRs, Port, Status)
                 let row_h = 48.0;
                 let show_alongside = network_mode == NetworkAccessMode::EasyTier;
@@ -1647,7 +1763,7 @@ fn paint(state: &mut State) -> EditRects {
                 ctx.draw_button(Rect::new(inner_x, y + (row_h - CONTROL_HEIGHT) / 2.0, fw, CONTROL_HEIGHT), &folder_label, Action::OpenSettingsFolder, true, false);
                 y += row_h + SECTION_GAP;
             }
-            4 => {
+            PERMISSIONS_PAGE => {
                 // Permissions: Card 1 (Screen Capture)
                 let cap_note = text("settings.capture_note", &[]);
                 let cap_nh = measure_wrapped_height(ctx.c.write, &ctx.c.formats.note, &cap_note, inner_w - 110.0);
@@ -2190,6 +2306,11 @@ fn select_page(page: usize) {
     if let Some(hwnd) = hwnd {
         if page == ABOUT_PAGE {
             spawn_system_probe(hwnd);
+        } else if page == APP_SHARING_PAGE {
+            let needs_scan = WINDOW.with(|slot| slot.borrow().as_ref().is_some_and(|s| !s.apps_scanned));
+            if needs_scan {
+                spawn_apps_scan(hwnd);
+            }
         }
         invalidate(hwnd);
     }
@@ -2477,6 +2598,66 @@ fn act(action: Action, anchor: Option<Rect>) {
             let snap = WINDOW.with(|slot| slot.borrow().as_ref().map(|s| (s.hwnd, s.server.clone())));
             if let Some((hwnd, server)) = snap {
                 server.remove_device(&device_id);
+                invalidate(hwnd);
+            }
+        }
+        Action::ToggleWhitelistOnly => {
+            let snap = WINDOW.with(|slot| slot.borrow().as_ref().map(|s| (s.hwnd, s.server.clone())));
+            if let Some((hwnd, server)) = snap {
+                let mut settings = server.settings.write().unwrap();
+                let mut updated = settings.clone();
+                updated.app_sharing_policy.whitelist_only = !updated.app_sharing_policy.whitelist_only;
+                let _ = save_settings(&mut settings, updated, &server.settings_path);
+                invalidate(hwnd);
+            }
+        }
+        Action::RefreshCatalogApps => {
+            if let Some(hwnd) = WINDOW.with(|slot| slot.borrow().as_ref().map(|s| s.hwnd)) {
+                spawn_apps_scan(hwnd);
+                invalidate(hwnd);
+            }
+        }
+        Action::AddCustomExecutable => {
+            let snap = WINDOW.with(|slot| slot.borrow().as_ref().map(|s| (s.hwnd, s.server.clone())));
+            if let Some((hwnd, server)) = snap
+                && let Some(exe_path) = pick_executable(hwnd)
+            {
+                let mut settings = server.settings.write().unwrap();
+                let mut updated = settings.clone();
+                if !updated.custom_shared_apps.iter().any(|p| p.eq_ignore_ascii_case(&exe_path)) {
+                    updated.custom_shared_apps.push(exe_path.clone());
+                }
+                if let Some(cat) = CatalogApp::from_executable(
+                    &exe_path,
+                    Some(&super::app::name(&exe_path)),
+                    None,
+                    None,
+                    crate::app_catalog::AppDiscoverySource::CustomExe,
+                ) {
+                    updated.app_sharing_policy.set_enabled(cat.to_shared_entry(true), true);
+                }
+                let _ = save_settings(&mut settings, updated, &server.settings_path);
+                drop(settings);
+                spawn_apps_scan(hwnd);
+                invalidate(hwnd);
+            }
+        }
+        Action::ToggleSharedApp(app_id) => {
+            let snap = WINDOW.with(|slot| {
+                slot.borrow().as_ref().map(|s| {
+                    let found = s.discovered_apps.iter().find(|a| a.app_id.eq_ignore_ascii_case(&app_id)).cloned();
+                    (s.hwnd, s.server.clone(), found)
+                })
+            });
+            if let Some((hwnd, server, Some(app))) = snap {
+                let mut settings = server.settings.write().unwrap();
+                let mut updated = settings.clone();
+                let next_enabled = !updated
+                    .app_sharing_policy
+                    .find_entry(&app.app_id)
+                    .is_some_and(|e| e.enabled);
+                updated.app_sharing_policy.set_enabled(app.to_shared_entry(next_enabled), next_enabled);
+                let _ = save_settings(&mut settings, updated, &server.settings_path);
                 invalidate(hwnd);
             }
         }
@@ -3037,6 +3218,19 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wp: WPARAM, lp: 
             }
             LRESULT(0)
         }
+        WM_APPS_SCANNED => {
+            if let Some(catalog) = SCANNED_APPS_RESULT.lock().unwrap().take() {
+                WINDOW.with(|slot| {
+                    if let Some(s) = slot.borrow_mut().as_mut() {
+                        s.discovered_apps = catalog;
+                        s.apps_scan_in_flight = false;
+                        s.apps_scanned = true;
+                    }
+                });
+                invalidate(window);
+            }
+            LRESULT(0)
+        }
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -3451,6 +3645,22 @@ impl Drop for Theme {
             let _ = DeleteObject(self.background_brush.into());
             let _ = DeleteObject(self.card_brush.into());
         }
+    }
+}
+
+/// An `.exe` file chosen in the system's Open File dialog; None when cancelled or not an executable.
+fn pick_executable(owner: HWND) -> Option<String> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let options = dialog.GetOptions().ok()?;
+        dialog.SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST).ok()?;
+        dialog.Show(Some(owner)).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let file = name.to_string().ok();
+        CoTaskMemFree(Some(name.0.cast()));
+        file.filter(|path| path.to_ascii_lowercase().ends_with(".exe"))
     }
 }
 

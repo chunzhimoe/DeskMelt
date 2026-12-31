@@ -1,10 +1,16 @@
-//! The apps a client can start, and their icons (`DockApps`, `AppLauncher` and `AppIconProvider` on the Mac): File
-//! Explorer, the apps pinned to the taskbar (packaged ones too: those Windows pins itself have no shortcut), then the
-//! running apps with windows the server offers.
+//! The apps a client can start, and their icons (`AppCatalog`, `AppLauncher` and `AppIconProvider` on the Mac).
+//!
+//! Optimized for Windows 10 Enterprise LTSC 2021 (Build 19044) where Microsoft Store is absent by default:
+//! 1. Start Menu `.lnk` recursive (`%ProgramData%` + `%APPDATA%`)
+//! 2. Desktop `.lnk` (`%PUBLIC%\Desktop` + `%USERPROFILE%\Desktop`)
+//! 3. Registry `Uninstall` (`HKLM`/`HKCU` + `WOW6432Node`) & `App Paths` (AutoCAD, SolidWorks, Photoshop, Office, VS Code)
+//! 4. User manually added `.exe` entries (`Settings.custom_shared_apps`)
+//! 5. Optional non-failing taskbar pins / `shell:AppsFolder` packaged apps + running windows
 
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use dm_core::app_sharing_policy::{AppSharingPolicy, infer_app_category, is_valid_app_identifier};
 use dm_core::taskband;
 use dm_protocol::{LaunchableApp, WindowInfo};
 use windows::Win32::Foundation::SIZE;
@@ -14,19 +20,27 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IBindCtx, IPersistFile, STGM_READ,
 };
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegCloseKey,
+    RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
+};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     IShellItem, IShellItemImageFactory, IShellLinkW, SHCreateItemFromIDList, SHCreateItemFromParsingName, SIGDN,
     SIGDN_FILESYSPATH, SIGDN_PARENTRELATIVEPARSING, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, ShellExecuteW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{HSTRING, Interface, w};
+use windows::core::{HSTRING, Interface, PWSTR, w};
 
 use super::app::{self, Identity};
+use crate::app_catalog::{
+    AppDiscoverySource, CatalogApp, extract_exe_path_from_registry_value, merge_discovered_apps,
+};
 use crate::clipboard;
 
 const ICON_PIXELS: i32 = 256;
+const MAX_SHORTCUT_DEPTH: usize = 6;
+const MAX_REGISTRY_SUBKEYS: usize = 2048;
 
 pub struct App {
     pub identity: Identity,
@@ -64,30 +78,308 @@ fn window_identity(window: &WindowInfo) -> Option<Identity> {
     }
 }
 
-/// File Explorer, the taskbar's pinned apps, then the apps of `windows` (the server's list) not listed yet.
-pub fn list(windows: &[WindowInfo]) -> Vec<App> {
-    let running: Vec<Identity> = windows
+/// Scans all local applications in Win10 Enterprise LTSC 2021-first priority order (never fails if Store is absent).
+pub fn scan_catalog(custom_exe_paths: &[String], windows: &[WindowInfo]) -> Vec<CatalogApp> {
+    let mut found = Vec::new();
+
+    // 1. Start Menu `.lnk` recursive (%ProgramData% + %APPDATA%)
+    for folder in start_menu_folders() {
+        scan_shortcuts_recursive(&folder, 0, AppDiscoverySource::StartMenu, &mut found);
+    }
+
+    // 2. Desktop `.lnk` (%PUBLIC%\Desktop + %USERPROFILE%\Desktop)
+    for folder in desktop_folders() {
+        scan_shortcuts_recursive(&folder, MAX_SHORTCUT_DEPTH, AppDiscoverySource::Desktop, &mut found);
+    }
+
+    // 3. Uninstall & App Paths Registry (AutoCAD, SolidWorks, Photoshop, Office, VS Code, etc.)
+    scan_uninstall_registry(&mut found);
+    scan_app_paths_registry(&mut found);
+
+    // 4. User manually added `.exe` entries
+    for raw in custom_exe_paths {
+        let path = Path::new(raw.trim());
+        if path.is_file() {
+            let name = app::name(raw.trim());
+            if let Some(item) = CatalogApp::from_executable(
+                raw.trim(),
+                Some(&name),
+                None,
+                None,
+                AppDiscoverySource::CustomExe,
+            ) {
+                found.push(item);
+            }
+        }
+    }
+
+    // 5. Optional non-failing taskbar pins / packaged apps + running windows
+    let windows_folder = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+    if let Some(mut explorer) = CatalogApp::from_executable(
+        &format!(r"{windows_folder}\explorer.exe"),
+        Some("File Explorer"),
+        None,
+        None,
+        AppDiscoverySource::AppsFolder,
+    ) {
+        explorer.is_pinned = true;
+        found.push(explorer);
+    }
+    for pinned in pinned() {
+        if let Some(mut item) = catalog_from_identity(&pinned, AppDiscoverySource::AppsFolder) {
+            item.is_pinned = true;
+            found.push(item);
+        }
+    }
+    for identity in windows
         .iter()
         .filter(|window| window.display_id.is_none())
         .filter_map(window_identity)
-        .collect();
-    let mut apps: Vec<App> = Vec::new();
-    let mut add = |identity: Identity, is_pinned: bool| {
-        if apps.iter().any(|app| app.identity.id == identity.id) {
-            return;
+    {
+        if let Some(mut item) = catalog_from_identity(&identity, AppDiscoverySource::Running) {
+            item.is_running = true;
+            found.push(item);
         }
-        let is_running = running.iter().any(|app| app.id == identity.id);
-        apps.push(App { identity, is_running, is_pinned });
-    };
-    let windows_folder = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
-    add(app::executable(&format!(r"{windows_folder}\explorer.exe")), true);
-    for pinned in pinned() {
-        add(pinned, true);
     }
-    for identity in running.iter().cloned() {
-        add(identity, false);
+
+    merge_discovered_apps(found)
+}
+
+fn catalog_from_identity(identity: &Identity, source: AppDiscoverySource) -> Option<CatalogApp> {
+    if !is_valid_app_identifier(&identity.id) {
+        return None;
+    }
+    let category = infer_app_category(&identity.name, &identity.launch).to_string();
+    let executable_path = (!identity.launch.starts_with("shell:") && identity.launch.to_ascii_lowercase().ends_with(".exe"))
+        .then(|| identity.launch.clone());
+    Some(CatalogApp {
+        app_id: identity.id.clone(),
+        display_name: identity.name.clone(),
+        version: None,
+        category,
+        executable_path,
+        launch_target: identity.launch.clone(),
+        source,
+        is_running: source == AppDiscoverySource::Running,
+        is_pinned: false,
+    })
+}
+
+/// Converts scanned catalog + server-configured policy entries into `App` list for client listing, launch, and icons.
+pub fn list_with_catalog(windows: &[WindowInfo], custom_exe_paths: &[String], policy: &AppSharingPolicy) -> Vec<App> {
+    let mut apps: Vec<App> = scan_catalog(custom_exe_paths, windows)
+        .into_iter()
+        .map(|item| App {
+            identity: Identity {
+                id: item.app_id,
+                name: item.display_name,
+                launch: item.launch_target,
+            },
+            is_running: item.is_running,
+            is_pinned: item.is_pinned,
+        })
+        .collect();
+
+    // Ensure any policy entry with a verified server-side executable_path is launchable even if not in Start Menu.
+    for entry in &policy.entries {
+        if apps.iter().any(|app| app.identity.id.eq_ignore_ascii_case(&entry.app_id)) {
+            continue;
+        }
+        if let Some(exe) = entry.executable_path.as_deref()
+            && Path::new(exe).is_file()
+            && is_valid_app_identifier(&entry.app_id)
+        {
+            apps.push(App {
+                identity: Identity {
+                    id: entry.app_id.clone(),
+                    name: entry.display_name.clone(),
+                    launch: exe.to_string(),
+                },
+                is_running: false,
+                is_pinned: false,
+            });
+        }
     }
     apps
+}
+
+/// File Explorer, the taskbar's pinned apps, then the apps of `windows` (legacy convenience helper).
+pub fn list(windows: &[WindowInfo]) -> Vec<App> {
+    list_with_catalog(windows, &[], &AppSharingPolicy::default())
+}
+
+fn start_menu_folders() -> Vec<PathBuf> {
+    let mut folders = Vec::new();
+    if let Some(program_data) = std::env::var_os("ProgramData") {
+        folders.push(PathBuf::from(program_data).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        folders.push(PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    folders
+}
+
+fn desktop_folders() -> Vec<PathBuf> {
+    let mut folders = Vec::new();
+    if let Some(public) = std::env::var_os("PUBLIC") {
+        folders.push(PathBuf::from(public).join("Desktop"));
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        folders.push(PathBuf::from(profile).join("Desktop"));
+    }
+    folders
+}
+
+fn scan_shortcuts_recursive(folder: &Path, depth: usize, source: AppDiscoverySource, out: &mut Vec<CatalogApp>) {
+    let Ok(entries) = std::fs::read_dir(folder) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.file_type() else { continue };
+        if meta.is_dir() && !meta.is_symlink() {
+            if depth < MAX_SHORTCUT_DEPTH {
+                scan_shortcuts_recursive(&path, depth + 1, source, out);
+            }
+            continue;
+        }
+        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("lnk")) {
+            continue;
+        }
+        let Some(target) = shortcut_target(&path) else { continue };
+        if !Path::new(&target).is_file() {
+            continue;
+        }
+        let name = path.file_stem().map(|s| s.to_string_lossy().into_owned());
+        if let Some(item) = CatalogApp::from_executable(
+            &target,
+            name.as_deref(),
+            None,
+            Some(path.to_string_lossy().into_owned()),
+            source,
+        ) {
+            out.push(item);
+        }
+    }
+}
+
+fn reg_read_string(key: HKEY, value_name: Option<&str>) -> Option<String> {
+    let name_h = value_name.map(HSTRING::from);
+    let pcwstr = name_h.as_ref().map_or(windows::core::PCWSTR::null(), |h| windows::core::PCWSTR(h.as_ptr()));
+    let mut size = 0u32;
+    unsafe { RegGetValueW(key, None, pcwstr, RRF_RT_REG_SZ, None, None, Some(&mut size)) }.ok().ok()?;
+    if size < 2 || size > 4096 {
+        return None;
+    }
+    let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+    unsafe {
+        RegGetValueW(
+            key,
+            None,
+            pcwstr,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            Some(&mut size),
+        )
+    }
+    .ok()
+    .ok()?;
+    let end = buf.iter().position(|&u| u == 0).unwrap_or(buf.len());
+    let text = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+fn enum_subkeys(root: HKEY, subkey_path: &str) -> Vec<(HKEY, String)> {
+    let mut parent = HKEY::default();
+    if unsafe { RegOpenKeyExW(root, &HSTRING::from(subkey_path), Some(0), KEY_READ, &mut parent) }.is_err() {
+        return Vec::new();
+    }
+    let mut result = Vec::new();
+    let mut name_buf = [0u16; 256];
+    for index in 0..MAX_REGISTRY_SUBKEYS as u32 {
+        let mut len = name_buf.len() as u32;
+        let status = unsafe {
+            RegEnumKeyExW(
+                parent,
+                index,
+                Some(PWSTR(name_buf.as_mut_ptr())),
+                &mut len,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if status.is_err() {
+            break;
+        }
+        let subname = String::from_utf16_lossy(&name_buf[..len as usize]);
+        let mut child = HKEY::default();
+        if unsafe { RegOpenKeyExW(parent, &HSTRING::from(subname.as_str()), Some(0), KEY_READ, &mut child) }.is_ok() {
+            result.push((child, subname));
+        }
+    }
+    let _ = unsafe { RegCloseKey(parent) };
+    result
+}
+
+fn scan_uninstall_registry(out: &mut Vec<CatalogApp>) {
+    const ROOTS: [(HKEY, &str); 3] = [
+        (HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (HKEY_LOCAL_MACHINE, r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+    ];
+    for (root, path) in ROOTS {
+        for (subkey, _name) in enum_subkeys(root, path) {
+            let display_name = reg_read_string(subkey, Some("DisplayName"));
+            let display_version = reg_read_string(subkey, Some("DisplayVersion"));
+            let display_icon = reg_read_string(subkey, Some("DisplayIcon"));
+            let _ = unsafe { RegCloseKey(subkey) };
+
+            let Some(name) = display_name else { continue };
+            let Some(icon_raw) = display_icon else { continue };
+            let Some(exe) = extract_exe_path_from_registry_value(&icon_raw) else { continue };
+            if !Path::new(&exe).is_file() {
+                continue;
+            }
+            if let Some(item) = CatalogApp::from_executable(
+                &exe,
+                Some(&name),
+                display_version,
+                None,
+                AppDiscoverySource::RegistryUninstall,
+            ) {
+                out.push(item);
+            }
+        }
+    }
+}
+
+fn scan_app_paths_registry(out: &mut Vec<CatalogApp>) {
+    const ROOTS: [(HKEY, &str); 2] = [
+        (HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\App Paths"),
+        (HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\App Paths"),
+    ];
+    for (root, path) in ROOTS {
+        for (subkey, _name) in enum_subkeys(root, path) {
+            let default_val = reg_read_string(subkey, None);
+            let _ = unsafe { RegCloseKey(subkey) };
+            let Some(raw) = default_val else { continue };
+            let Some(exe) = extract_exe_path_from_registry_value(&raw) else { continue };
+            if !Path::new(&exe).is_file() {
+                continue;
+            }
+            let name = app::name(&exe);
+            if let Some(item) = CatalogApp::from_executable(
+                &exe,
+                Some(&name),
+                None,
+                None,
+                AppDiscoverySource::RegistryAppPaths,
+            ) {
+                out.push(item);
+            }
+        }
+    }
 }
 
 /// The taskbar's pins in its order (`Taskband\Favorites`), else the shortcuts in its `User Pinned` folder (which

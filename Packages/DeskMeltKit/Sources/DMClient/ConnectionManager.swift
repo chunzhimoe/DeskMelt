@@ -13,6 +13,8 @@ public final class ConnectionManager {
     public let appListHistory: AppListHistoryStore
     public let servers: SavedServerStore
     public let launchers: AppLaunchStore
+    /// Unified cross-device App Center store (favorites, recent launches, custom order).
+    public let appCenter: AppCenterStore
     /// The app icons kept between launches (G-46); nil keeps none, as in tests that must not write to the user's caches.
     public let iconCache: AppIconCache?
     /// Main views follow this request even when the same server is selected repeatedly.
@@ -27,7 +29,8 @@ public final class ConnectionManager {
 
     public init(platform: any ClientPlatform, settings: ClientSettings = .shared, servers: SavedServerStore = .shared,
                 launchers: AppLaunchStore? = nil, iconCache: AppIconCache? = nil,
-                deviceIdentity: DeviceIdentity? = nil, requireEncryption: Bool? = nil) {
+                deviceIdentity: DeviceIdentity? = nil, requireEncryption: Bool? = nil,
+                appCenter: AppCenterStore? = nil) {
         self.platform = platform
         self.iconCache = iconCache
         self.settings = settings
@@ -35,6 +38,7 @@ public final class ConnectionManager {
         appListHistory = settings.appListHistory
         self.servers = servers
         self.launchers = launchers ?? servers.makeLaunchStore()
+        self.appCenter = appCenter ?? AppCenterStore(defaults: servers === SavedServerStore.shared ? .standard : UserDefaults())
         let usesEncryption = requireEncryption ?? (deviceIdentity != nil || servers === SavedServerStore.shared)
         self.requireEncryption = usesEncryption
         self.deviceIdentity = deviceIdentity ?? (usesEncryption ? DeviceIdentity.loadOrCreate(account: "client") : nil)
@@ -92,10 +96,28 @@ public final class ConnectionManager {
         if let connection = connection(host: server.host, port: server.port) { remove(connection) }
         windowListHistory.forget(hostKey: server.id)
         appListHistory.forget(hostKey: server.id)
+        appCenter.forget(serverKey: server.id)
         settings.widgetSelection.forget(hostKey: server.id)
         iconCache?.forget(hostKey: server.id)
         launchers.forget(serverID: server.id)
         servers.forget(server)
+    }
+
+    /// Launches a remote app from the unified App Center and records it in recent launches.
+    public func launchApp(serverKey: String, appId: String) {
+        appCenter.recordLaunch(serverKey: serverKey, appId: appId)
+        if let existing = connection(hostKey: serverKey) {
+            if let app = existing.apps.first(where: { $0.bundleID == appId }) {
+                existing.launch(app)
+            } else {
+                existing.requestLaunch(bundleID: appId)
+            }
+            return
+        }
+        if let saved = servers.servers.first(where: { $0.id == serverKey }) {
+            let conn = connect(host: saved.host, port: saved.port)
+            conn.requestLaunch(bundleID: appId)
+        }
     }
 
     /// A pinned proxy may start this client; only a currently saved server can be launched.

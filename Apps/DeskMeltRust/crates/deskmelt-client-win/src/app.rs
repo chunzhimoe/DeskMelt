@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::Instant;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use dm_client_core::app_center::AppCenterStore;
 use dm_client_core::connection::{ClientIdentity, HostConnection, Output, State, WindowEvent};
 use dm_client_core::driver::{Driver, DriverConfig, DriverEvent, Handle, SecureClientConfig};
 use dm_client_core::main_view::LockKind;
@@ -29,10 +30,10 @@ use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_MESSAGE, KillTimer, MSG, PostMessageW, PostQuitMessage,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_MESSAGE, IDYES, KillTimer, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MSG, MessageBoxW, PostMessageW, PostQuitMessage,
     RegisterClassW, SetTimer, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_TIMER, WNDCLASSW,
 };
-use windows::core::w;
+use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::add_server;
 use crate::cli::{self, Arguments};
@@ -127,6 +128,8 @@ pub struct ServerView {
     pub has_saved_code: bool,
     /// The server offers its desktop widgets (G-102 / W-127): what is chosen of them. `None` for a server without them.
     pub widgets: Option<WidgetSummary>,
+    /// Measured RTT latency in milliseconds (from discovery probe or EasyTier peer status), if known.
+    pub latency_ms: Option<f64>,
 }
 
 /// The main window's row of a server's widgets: whether any are chosen and the titles of those the server has now.
@@ -176,6 +179,7 @@ struct App {
     supports_hevc: bool,
     settings: ClientSettings,
     saved: SavedServerStore,
+    app_center: AppCenterStore,
     device_identity: dm_core::device_identity::DeviceIdentity,
     language: Language,
     keyboard_is_japanese: bool,
@@ -259,6 +263,7 @@ pub fn run() -> i32 {
 
     let settings = ClientSettings::load(&store::settings_path());
     let saved = SavedServerStore::load(&store::servers_path());
+    let app_center = AppCenterStore::load(&store::app_center_path());
     let device_identity = dm_win::credential::load_or_create_device_identity(
         dm_win::credential::client_device_identity_target(),
         "DeskMelt",
@@ -274,6 +279,7 @@ pub fn run() -> i32 {
         supports_hevc,
         settings,
         saved,
+        app_center,
         device_identity,
         language,
         keyboard_is_japanese: store::keyboard_is_japanese(),
@@ -484,10 +490,16 @@ pub fn forget_saved(host: &str, port: u16) {
         None => {
             APP.with(|slot| {
                 if let Some(app) = slot.borrow_mut().as_mut() {
-                    store::forget_launchers(&format!("{host}:{port}"));
-                    store::forget_widget_keys(&format!("{host}:{port}"));
-                    app.saved.forget(&CredentialCodes, &format!("{host}:{port}"));
-                    history().forget(&format!("{host}:{port}"));
+                    let key = format!("{host}:{port}");
+                    store::forget_launchers(&key);
+                    store::forget_widget_keys(&key);
+                    app.saved.forget(&CredentialCodes, &key);
+                    if app.app_center.forget_server(&key)
+                        && let Err(error) = app.app_center.save(&store::app_center_path())
+                    {
+                        dm_win::log!("cannot save app center state: {error}");
+                    }
+                    history().forget(&key);
                     app.share_window_history();
                     if let Err(error) = app.saved.save(&store::servers_path()) {
                         dm_win::log!("cannot save the servers: {error}");
@@ -552,15 +564,118 @@ pub fn open_window(id: u32, window: WindowInfo) {
 }
 
 pub fn launch_app(id: u32, bundle_id: String) {
-    APP.with(|slot| {
+    let needs_connect = APP.with(|slot| {
         if let Some(app) = slot.borrow_mut().as_mut() {
             if let Some(server) = app.servers.iter().find(|s| s.id == id) {
                 let host_key = format!("{}:{}", server.view.host, server.view.port);
                 history().record_app(&host_key, &bundle_id);
+                app.app_center.record_launch(&host_key, &bundle_id);
+                if let Err(error) = app.app_center.save(&store::app_center_path()) {
+                    dm_win::log!("cannot save app center state: {error}");
+                }
+                return server.driver.is_none();
             }
         }
+        false
     });
+    if needs_connect {
+        connect_server(id);
+        let b = bundle_id.clone();
+        with_handle(id, move |handle| {
+            handle.call(move |connection| {
+                connection.request_launch(&b);
+                connection.reconnect_now();
+            })
+        });
+        publish();
+        return;
+    }
     with_handle(id, move |handle| handle.call(move |connection| connection.launch(&bundle_id)));
+    publish();
+}
+
+/// Snapshot of the persistent App Center store for rendering the unified view.
+pub fn app_center_store() -> AppCenterStore {
+    APP.with(|slot| slot.borrow().as_ref().map(|app| app.app_center.clone()).unwrap_or_default())
+}
+
+pub fn is_favorite_app(id: u32, bundle_id: &str) -> bool {
+    APP.with(|slot| {
+        let slot = slot.borrow();
+        let Some(app) = slot.as_ref() else { return false };
+        let Some(server) = app.servers.iter().find(|s| s.id == id) else { return false };
+        let host_key = format!("{}:{}", server.view.host, server.view.port);
+        app.app_center.is_favorite(&host_key, bundle_id)
+    })
+}
+
+pub fn toggle_favorite_app(id: u32, bundle_id: &str) {
+    let changed = APP.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(app) = slot.as_mut() else { return false };
+        let Some(server) = app.servers.iter().find(|s| s.id == id) else { return false };
+        let host_key = format!("{}:{}", server.view.host, server.view.port);
+        app.app_center.toggle_favorite(&host_key, bundle_id);
+        if let Err(error) = app.app_center.save(&store::app_center_path()) {
+            dm_win::log!("cannot save app center state: {error}");
+        }
+        true
+    });
+    if changed {
+        publish();
+    }
+}
+
+/// Stops viewing all currently open local viewer windows belonging to `bundle_id` on server `id`.
+pub fn stop_viewing_app(id: u32, bundle_id: &str) {
+    let window_ids: Vec<u32> = APP.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|app| app.servers.iter().find(|s| s.id == id))
+            .map(|server| {
+                server
+                    .view
+                    .windows
+                    .iter()
+                    .filter(|w| w.bundle_id.as_deref() == Some(bundle_id) && server.view.open.contains(&w.window_id))
+                    .map(|w| w.window_id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    for window_id in window_ids {
+        stop_viewing(id, window_id);
+    }
+}
+
+/// Prompts for user confirmation before terminating a remote application so unsaved work is protected.
+pub fn confirm_and_quit_app(owner: HWND, id: u32, bundle_id: String, app_name: &str) {
+    let (language, server_name) = APP.with(|slot| {
+        let slot = slot.borrow();
+        let Some(app) = slot.as_ref() else {
+            return (Language::English, String::new());
+        };
+        let server_name = app
+            .servers
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.view.display_name().to_string())
+            .unwrap_or_default();
+        (app.language, server_name)
+    });
+    let title = HSTRING::from(dm_client_core::main_view::pick(language, dm_client_core::main_view::QUIT_REMOTE_APP_TITLE));
+    let message = HSTRING::from(dm_client_core::main_view::confirm_quit_app_message(language, app_name, &server_name));
+    let choice = unsafe {
+        MessageBoxW(
+            Some(owner),
+            PCWSTR(message.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+    };
+    if choice == IDYES {
+        quit_app(id, bundle_id);
+    }
 }
 
 pub fn stop_viewing(id: u32, window_id: u32) {
@@ -883,6 +998,11 @@ pub fn forget(id: u32) {
         store::forget_launchers(&key);
         store::forget_widget_keys(&key);
         app.saved.forget(&CredentialCodes, &key);
+        if app.app_center.forget_server(&key)
+            && let Err(error) = app.app_center.save(&store::app_center_path())
+        {
+            dm_win::log!("cannot save app center state: {error}");
+        }
         history().forget(&key);
         app.share_window_history();
         if let Err(error) = app.saved.save(&store::servers_path()) {
@@ -1044,8 +1164,27 @@ fn drain_discovery(window: HWND) {
         return;
     }
     if let Some(snapshot) = crate::peer_discovery::poll() {
+        let mut latency_changed = false;
+        APP.with(|slot| {
+            if let Some(app) = slot.borrow_mut().as_mut() {
+                for server in &mut app.servers {
+                    let measured = snapshot
+                        .peers
+                        .iter()
+                        .find(|peer| peer.host.eq_ignore_ascii_case(&server.view.host))
+                        .and_then(|peer| peer.latency_ms);
+                    if measured.is_some() && server.view.latency_ms != measured {
+                        server.view.latency_ms = measured;
+                        latency_changed = true;
+                    }
+                }
+            }
+        });
         main_window::update_discovery(snapshot.clone());
         add_server::update_peers(&snapshot);
+        if latency_changed {
+            publish();
+        }
     }
 }
 
@@ -1328,6 +1467,7 @@ impl App {
                 is_saved: false,
                 has_saved_code: false,
                 widgets: None,
+                latency_ms: None,
             },
         });
         id

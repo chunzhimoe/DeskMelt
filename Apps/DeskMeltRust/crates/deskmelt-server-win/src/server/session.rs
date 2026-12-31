@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use dm_core::app_sharing_policy::is_valid_app_identifier;
 use dm_core::device_permissions::{DeviceAction, DevicePermissions};
 use dm_core::elevated_control::{Consent, HelperPresence};
 use dm_core::gamepad;
@@ -42,13 +43,13 @@ use crate::win::{clock, notifications, session_state, vigem, window};
 
 /// Work for the worker thread.
 enum Request {
-    ListWindows { permissions: DevicePermissions },
-    Thumbnail { window_id: u32, max_pixel_size: u32 },
-    CloseWindow { window_id: u32 },
-    ListApps { permissions: DevicePermissions },
-    LaunchApp { bundle_id: String, permissions: DevicePermissions },
-    QuitApp { bundle_id: String },
-    AppIcon { bundle_id: String },
+    ListWindows { permissions: DevicePermissions, peer_device_id: Option<String> },
+    Thumbnail { window_id: u32, max_pixel_size: u32, permissions: DevicePermissions, peer_device_id: Option<String> },
+    CloseWindow { window_id: u32, permissions: DevicePermissions, peer_device_id: Option<String> },
+    ListApps { permissions: DevicePermissions, peer_device_id: Option<String> },
+    LaunchApp { bundle_id: String, permissions: DevicePermissions, peer_device_id: Option<String> },
+    QuitApp { bundle_id: String, permissions: DevicePermissions, peer_device_id: Option<String> },
+    AppIcon { bundle_id: String, permissions: DevicePermissions, peer_device_id: Option<String> },
     OpenNotification { id: u32, app_id: Option<String> },
 }
 
@@ -328,8 +329,8 @@ fn receive(
                 } else {
                     sender.send(ControlMessage::Error { message: text("error.permission_denied", &[]) });
                 }
-            } else if !handle_stream_message(&message, server, sender, streams, &permissions) {
-                handle(message, sender, requests, &permissions);
+            } else if !handle_stream_message(&message, server, sender, streams, &permissions, peer_device_id) {
+                handle(message, sender, requests, &permissions, peer_device_id);
             }
             // viewedApps / entireMac follow the streams shown without inspecting windows on every FrameAck or input.
             // This runs after the message was handled, so a new stream's `StartCapture` comes before its sound is looked
@@ -430,6 +431,7 @@ fn handle_stream_message(
     sender: &Outbox,
     streams: &mut Streams,
     permissions: &DevicePermissions,
+    peer_device_id: Option<&str>,
 ) -> bool {
     let table = &streams.table;
     match message {
@@ -456,11 +458,14 @@ fn handle_stream_message(
                 sender.send(ControlMessage::Error { message: text("error.window_unavailable", &[]) });
                 return true;
             };
-            if let Some(bundle_id) = info.bundle_id.as_deref()
-                && !permissions.permits_app(bundle_id)
-            {
-                sender.send(ControlMessage::Error { message: text("error.permission_denied", &[]) });
-                return true;
+            if info.display_id.is_none() {
+                let authorized = info.bundle_id.as_deref().is_some_and(|id| {
+                    settings.app_sharing_policy.is_app_allowed(id, peer_device_id, permissions)
+                });
+                if !authorized {
+                    sender.send(ControlMessage::Error { message: text("error.permission_denied", &[]) });
+                    return true;
+                }
             }
             if let (Source::Window(_), Some(watcher)) = (source, &streams.auto_open) {
                 watcher.book.lock().unwrap().undecline(value.window_id);
@@ -770,7 +775,14 @@ fn no_widget_pictures(request: &dm_protocol::WidgetPictureRequest) -> ControlMes
     ControlMessage::WidgetPictures { value: dm_protocol::WidgetPictures { generation: 0, pictures } }
 }
 
-fn handle(message: ControlMessage, sender: &Outbox, requests: &Sender<Request>, permissions: &DevicePermissions) {
+fn handle(
+    message: ControlMessage,
+    sender: &Outbox,
+    requests: &Sender<Request>,
+    permissions: &DevicePermissions,
+    peer_device_id: Option<&str>,
+) {
+    let peer_id = peer_device_id.map(str::to_string);
     let reply = match message {
         ControlMessage::Ping { client_time } => {
             Some(ControlMessage::Pong { client_time, server_time: clock::now_ns() })
@@ -779,14 +791,19 @@ fn handle(message: ControlMessage, sender: &Outbox, requests: &Sender<Request>, 
             if !permissions.permits_action(DeviceAction::View) {
                 Some(ControlMessage::WindowList { value: Vec::new() })
             } else {
-                let _ = requests.send(Request::ListWindows { permissions: permissions.clone() });
+                let _ = requests.send(Request::ListWindows { permissions: permissions.clone(), peer_device_id: peer_id });
                 None
             }
         }
         ControlMessage::RequestThumbnail { window_id, max_pixel_size } => {
             if permissions.permits_action(DeviceAction::View) {
                 let max_pixel_size = dm_core::encoding_policy::thumbnail_pixel_size(max_pixel_size) as u32;
-                let _ = requests.send(Request::Thumbnail { window_id, max_pixel_size });
+                let _ = requests.send(Request::Thumbnail {
+                    window_id,
+                    max_pixel_size,
+                    permissions: permissions.clone(),
+                    peer_device_id: peer_id,
+                });
             }
             None
         }
@@ -794,7 +811,11 @@ fn handle(message: ControlMessage, sender: &Outbox, requests: &Sender<Request>, 
             if !permissions.permits_action(DeviceAction::Control) {
                 Some(ControlMessage::Error { message: text("error.permission_denied", &[]) })
             } else {
-                let _ = requests.send(Request::CloseWindow { window_id });
+                let _ = requests.send(Request::CloseWindow {
+                    window_id,
+                    permissions: permissions.clone(),
+                    peer_device_id: peer_id,
+                });
                 None
             }
         }
@@ -802,29 +823,44 @@ fn handle(message: ControlMessage, sender: &Outbox, requests: &Sender<Request>, 
             if !permissions.permits_action(DeviceAction::View) {
                 Some(ControlMessage::AppList { value: Vec::new() })
             } else {
-                let _ = requests.send(Request::ListApps { permissions: permissions.clone() });
+                let _ = requests.send(Request::ListApps { permissions: permissions.clone(), peer_device_id: peer_id });
                 None
             }
         }
         ControlMessage::LaunchApp { bundle_id } => {
-            if !permissions.permits_action(DeviceAction::Launch) || !permissions.permits_app(&bundle_id) {
+            if !is_valid_app_identifier(&bundle_id)
+                || !permissions.permits_action(DeviceAction::Launch)
+                || !permissions.permits_app(&bundle_id)
+            {
                 Some(ControlMessage::Error { message: text("error.permission_denied", &[]) })
             } else {
-                let _ = requests.send(Request::LaunchApp { bundle_id, permissions: permissions.clone() });
+                let _ = requests.send(Request::LaunchApp {
+                    bundle_id,
+                    permissions: permissions.clone(),
+                    peer_device_id: peer_id,
+                });
                 None
             }
         }
         ControlMessage::QuitApp { bundle_id } => {
-            if !permissions.permits_action(DeviceAction::Control) {
+            if !is_valid_app_identifier(&bundle_id) || !permissions.permits_action(DeviceAction::Control) {
                 Some(ControlMessage::Error { message: text("error.permission_denied", &[]) })
             } else {
-                let _ = requests.send(Request::QuitApp { bundle_id });
+                let _ = requests.send(Request::QuitApp {
+                    bundle_id,
+                    permissions: permissions.clone(),
+                    peer_device_id: peer_id,
+                });
                 None
             }
         }
         ControlMessage::RequestAppIcon { bundle_id } => {
-            if permissions.permits_action(DeviceAction::View) {
-                let _ = requests.send(Request::AppIcon { bundle_id });
+            if is_valid_app_identifier(&bundle_id) && permissions.permits_action(DeviceAction::View) {
+                let _ = requests.send(Request::AppIcon {
+                    bundle_id,
+                    permissions: permissions.clone(),
+                    peer_device_id: peer_id,
+                });
             }
             None
         }
@@ -1004,60 +1040,119 @@ fn start_worker(server: Arc<Server>, sender: Outbox) -> Sender<Request> {
                 continue;
             }
             match request {
-                Request::ListWindows { permissions } => {
+                Request::ListWindows { permissions, peer_device_id } => {
+                    let policy = server.settings.read().unwrap().app_sharing_policy.clone();
                     let windows: Vec<WindowInfo> = server
                         .registry
                         .lock()
                         .unwrap()
                         .list()
                         .into_iter()
-                        .filter(|w| w.bundle_id.as_deref().is_none_or(|id| permissions.permits_app(id)))
+                        .filter(|w| {
+                            w.display_id.is_some()
+                                || w.bundle_id.as_deref().is_some_and(|id| {
+                                    policy.is_app_allowed(id, peer_device_id.as_deref(), &permissions)
+                                })
+                        })
                         .collect();
                     sender.send(ControlMessage::WindowList { value: windows });
                 }
-                Request::Thumbnail { window_id, max_pixel_size } => {
-                    let source = server.registry.lock().unwrap().source(window_id);
-                    let (Some(source), Some(thumbnailer)) = (source, &thumbnailer) else { continue };
+                Request::Thumbnail { window_id, max_pixel_size, permissions, peer_device_id } => {
+                    let (source, info) = {
+                        let registry = server.registry.lock().unwrap();
+                        (registry.source(window_id), registry.info(window_id))
+                    };
+                    let (Some(source), Some(info), Some(thumbnailer)) = (source, info, &thumbnailer) else { continue };
+                    if info.display_id.is_none() {
+                        let policy = server.settings.read().unwrap().app_sharing_policy.clone();
+                        let allowed = info.bundle_id.as_deref().is_some_and(|id| {
+                            policy.is_app_allowed(id, peer_device_id.as_deref(), &permissions)
+                        });
+                        if !allowed {
+                            continue;
+                        }
+                    }
                     match thumbnailer.jpeg(source, max_pixel_size) {
                         Ok(jpeg) => sender.send(ControlMessage::Thumbnail { window_id, jpeg }),
                         Err(error) => log!("no thumbnail for window {window_id}: {error}"),
                     }
                 }
-                Request::CloseWindow { window_id } => {
+                Request::CloseWindow { window_id, permissions, peer_device_id } => {
+                    let policy = server.settings.read().unwrap().app_sharing_policy.clone();
+                    let authorized = server.registry.lock().unwrap().info(window_id).is_some_and(|info| {
+                        info.display_id.is_some()
+                            || info.bundle_id.as_deref().is_some_and(|id| {
+                                policy.is_app_allowed(id, peer_device_id.as_deref(), &permissions)
+                            })
+                    });
+                    if !authorized {
+                        sender.send(ControlMessage::Error { message: text("error.permission_denied", &[]) });
+                        continue;
+                    }
                     server.registry.lock().unwrap().close(window_id);
                     thread::sleep(Duration::from_millis(500));
-                    let windows = server.registry.lock().unwrap().list();
+                    let windows: Vec<WindowInfo> = server
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .list()
+                        .into_iter()
+                        .filter(|w| {
+                            w.display_id.is_some()
+                                || w.bundle_id.as_deref().is_some_and(|id| {
+                                    policy.is_app_allowed(id, peer_device_id.as_deref(), &permissions)
+                                })
+                        })
+                        .collect();
                     sender.send(ControlMessage::WindowList { value: windows });
                 }
-                Request::ListApps { permissions } => {
+                Request::ListApps { permissions, peer_device_id } => {
+                    let (policy, custom_apps) = {
+                        let s = server.settings.read().unwrap();
+                        (s.app_sharing_policy.clone(), s.custom_shared_apps.clone())
+                    };
                     let windows = server.registry.lock().unwrap().list();
-                    apps = apps::list(&windows)
+                    apps = apps::list_with_catalog(&windows, &custom_apps, &policy)
                         .into_iter()
-                        .filter(|app| permissions.permits_app(&app.identity.id))
+                        .filter(|app| policy.is_app_allowed(&app.identity.id, peer_device_id.as_deref(), &permissions))
                         .collect();
                     sender.send(ControlMessage::AppList { value: apps.iter().map(App::launchable).collect() });
                 }
-                Request::LaunchApp { bundle_id, permissions } => {
-                    if !permissions.permits_app(&bundle_id) {
+                Request::LaunchApp { bundle_id, permissions, peer_device_id } => {
+                    let (policy, custom_apps) = {
+                        let s = server.settings.read().unwrap();
+                        (s.app_sharing_policy.clone(), s.custom_shared_apps.clone())
+                    };
+                    if !is_valid_app_identifier(&bundle_id)
+                        || !policy.is_launch_allowed(&bundle_id, peer_device_id.as_deref(), &permissions)
+                    {
                         sender.send(ControlMessage::Error { message: text("error.permission_denied", &[]) });
                         continue;
                     }
                     let windows = server.registry.lock().unwrap().list();
-                    apps = apps::list(&windows);
-                    match apps.iter().find(|app| app.identity.id == bundle_id) {
+                    apps = apps::list_with_catalog(&windows, &custom_apps, &policy);
+                    match apps.iter().find(|app| app.identity.id.eq_ignore_ascii_case(&bundle_id)) {
                         Some(app) if apps::launch(&app.identity) => {
-                            log!("launched {bundle_id}");
-                            wait_for_window(server.clone(), sender.clone(), bundle_id, windows);
+                            log!("launched {}", app.identity.id);
+                            wait_for_window(server.clone(), sender.clone(), app.identity.id.clone(), windows);
                         }
                         Some(_) => sender.send(ControlMessage::Error { message: text("error.start_app", &[]) }),
                         None => sender.send(ControlMessage::Error { message: text("error.app_unavailable", &[]) }),
                     }
                 }
-                Request::QuitApp { bundle_id } => {
+                Request::QuitApp { bundle_id, permissions, peer_device_id } => {
+                    let (policy, custom_apps) = {
+                        let s = server.settings.read().unwrap();
+                        (s.app_sharing_policy.clone(), s.custom_shared_apps.clone())
+                    };
+                    if !policy.is_app_allowed(&bundle_id, peer_device_id.as_deref(), &permissions) {
+                        sender.send(ControlMessage::Error { message: text("error.permission_denied", &[]) });
+                        continue;
+                    }
                     let windows = server.registry.lock().unwrap().list();
                     let ids: Vec<u32> = windows
                         .iter()
-                        .filter(|window| window.bundle_id.as_deref() == Some(bundle_id.as_str()))
+                        .filter(|window| window.bundle_id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(&bundle_id)))
                         .map(|window| window.window_id)
                         .collect();
                     if ids.is_empty() {
@@ -1069,22 +1164,43 @@ fn start_worker(server: Arc<Server>, sender: Outbox) -> Sender<Request> {
                         server.registry.lock().unwrap().close(id);
                     }
                     thread::sleep(Duration::from_secs(1));
-                    let windows = server.registry.lock().unwrap().list();
-                    apps = apps::list(&windows);
-                    sender.send(ControlMessage::WindowList { value: windows });
+                    let all_windows = server.registry.lock().unwrap().list();
+                    let filtered_windows: Vec<WindowInfo> = all_windows
+                        .iter()
+                        .filter(|w| {
+                            w.display_id.is_some()
+                                || w.bundle_id.as_deref().is_some_and(|id| {
+                                    policy.is_app_allowed(id, peer_device_id.as_deref(), &permissions)
+                                })
+                        })
+                        .cloned()
+                        .collect();
+                    apps = apps::list_with_catalog(&all_windows, &custom_apps, &policy)
+                        .into_iter()
+                        .filter(|app| policy.is_app_allowed(&app.identity.id, peer_device_id.as_deref(), &permissions))
+                        .collect();
+                    sender.send(ControlMessage::WindowList { value: filtered_windows });
                     sender.send(ControlMessage::AppList { value: apps.iter().map(App::launchable).collect() });
                 }
                 Request::OpenNotification { id, app_id } => {
                     open_notification(server.clone(), sender.clone(), id, app_id)
                 }
-                Request::AppIcon { bundle_id } => {
-                    if !apps.iter().any(|app| app.identity.id == bundle_id) {
+                Request::AppIcon { bundle_id, permissions, peer_device_id } => {
+                    let (policy, custom_apps) = {
+                        let s = server.settings.read().unwrap();
+                        (s.app_sharing_policy.clone(), s.custom_shared_apps.clone())
+                    };
+                    if !policy.is_app_allowed(&bundle_id, peer_device_id.as_deref(), &permissions) {
+                        sender.send(ControlMessage::AppIcon { bundle_id, png: None });
+                        continue;
+                    }
+                    if !apps.iter().any(|app| app.identity.id.eq_ignore_ascii_case(&bundle_id)) {
                         let windows = server.registry.lock().unwrap().list();
-                        apps = apps::list(&windows);
+                        apps = apps::list_with_catalog(&windows, &custom_apps, &policy);
                     }
                     let identity = apps
                         .iter()
-                        .find(|app| app.identity.id == bundle_id)
+                        .find(|app| app.identity.id.eq_ignore_ascii_case(&bundle_id))
                         .map(|app| app.identity.clone())
                         .or_else(|| notifications::forwarded_package(&bundle_id));
                     let png = identity.as_ref().and_then(apps::icon_png);
