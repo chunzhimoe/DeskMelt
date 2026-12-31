@@ -182,6 +182,12 @@ final class KeyboardForwarder {
         if type == .flagsChanged {
             // Only the process tap sends them, so that they are not sent twice.
             guard kind == .process else { return false }
+            // Keep Caps Lock (0x39) local while local input method is active: macOS Chinese Pinyin uses Caps Lock
+            // to switch between Chinese and English, and forwarding it would toggle Caps Lock on the remote host.
+            if keyCode == 0x39, let localInputTakes, localInputTakes(keyCode, modifiers) {
+                logKey("flags", kind: kind, keyCode: keyCode, modifiers: modifiers, decision: "local input")
+                return false
+            }
             heldModifierKeys.flagsChanged(keyCode: keyCode, modifiers: modifiers)
             // The Globe key stays on this Mac (G-63), and a change that names no modifier key is not sent (G-88).
             if KeyForwardingPolicy.sendsModifierChange(keyCode: keyCode) {

@@ -5,13 +5,29 @@
 use dm_core::localization::Localizer;
 use std::sync::OnceLock;
 
-const CATALOGS: &[(&str, &str)] =
-    &[("en", include_str!("../resources/locales/en.json")), ("ja", include_str!("../resources/locales/ja.json"))];
+const CATALOGS: &[(&str, &str)] = &[
+    ("en", include_str!("../resources/locales/en.json")),
+    ("ja", include_str!("../resources/locales/ja.json")),
+    ("zh-hans", include_str!("../resources/locales/zh-Hans.json")),
+];
+
+static LANGUAGE_OVERRIDE: OnceLock<Option<String>> = OnceLock::new();
+
+/// Sets an explicit UI language override (e.g. `"zh-Hans"`, `"en"`, `"ja"`) loaded from server `settings.json`
+/// before the first localized string is rendered.
+pub fn set_language_override(language: Option<String>) {
+    let _ = LANGUAGE_OVERRIDE.set(language);
+}
 
 /// Renders a complete UI message. Named arguments allow translators to change word order.
 pub fn text(key: &str, arguments: &[(&str, String)]) -> String {
     static LOCALIZER: OnceLock<Localizer> = OnceLock::new();
-    LOCALIZER.get_or_init(|| Localizer::choosing(CATALOGS, &preferred_languages())).text(key, arguments)
+    LOCALIZER
+        .get_or_init(|| {
+            let override_tag = LANGUAGE_OVERRIDE.get().and_then(|opt| opt.as_deref());
+            Localizer::choosing_with_override(CATALOGS, override_tag, &preferred_languages())
+        })
+        .text(key, arguments)
 }
 
 #[cfg(windows)]
@@ -34,6 +50,9 @@ mod tests {
         assert_eq!(Localizer::choosing(CATALOGS, &["ja-JP".into()]).text("tray_panel.connected", args), "2台が接続中");
         assert_eq!(Localizer::choosing(CATALOGS, &["fr".into(), "ja".into()]).text("tray.quit", &[]), "DeskMelt Serverを終了");
         assert_eq!(Localizer::choosing(CATALOGS, &["en-US".into(), "ja".into()]).text("tray.quit", &[]), "Quit DeskMelt Server");
+        assert_eq!(Localizer::choosing(CATALOGS, &["zh-CN".into()]).text("tray_panel.connected", args), "已连接：2");
+        assert_eq!(Localizer::choosing(CATALOGS, &["zh-Hans-CN".into()]).text("settings.app_sharing", &[]), "应用共享");
+        assert_eq!(Localizer::choosing(CATALOGS, &["zh-SG".into()]).text("tray.quit", &[]), "退出 DeskMelt Server");
         assert_eq!(Localizer::choosing(CATALOGS, &["fr".into()]).text("tray_panel.connected", args), "Connected: 2");
     }
 

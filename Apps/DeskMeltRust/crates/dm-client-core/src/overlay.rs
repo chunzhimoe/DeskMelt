@@ -10,15 +10,27 @@ pub enum Language {
     #[default]
     English,
     Japanese,
+    SimplifiedChinese,
 }
 
 impl Language {
-    /// The language of the sentences for the user's UI languages, most preferred first (language tags such as `ja-JP`; the
-    /// Windows client's `GetUserPreferredUILanguages`, Android's `LocaleList`): the first one there is a catalog for, else
-    /// English.
+    /// The language of the sentences for the user's UI languages, most preferred first (language tags such as `zh-CN`,
+    /// `ja-JP`; the Windows client's `GetUserPreferredUILanguages`, Android's `LocaleList`): the first one there is a
+    /// catalog for, else English.
     pub fn choosing(preferred: &[String]) -> Self {
-        match dm_core::localization::choose(preferred, &["en", "ja"]) {
+        match dm_core::localization::choose(preferred, &["en", "ja", "zh-hans"]) {
             Some(1) => Self::Japanese,
+            Some(2) => Self::SimplifiedChinese,
+            _ => Self::English,
+        }
+    }
+
+    /// Chooses a language honoring an optional explicit preference override (e.g. `"zh-Hans"`, `"en"`, `"ja"`),
+    /// falling back to `preferred` system languages when unset or `"system"`.
+    pub fn choosing_with_override(preferred_override: Option<&str>, preferred: &[String]) -> Self {
+        match dm_core::localization::choose_with_override(preferred_override, preferred, &["en", "ja", "zh-hans"]) {
+            Some(1) => Self::Japanese,
+            Some(2) => Self::SimplifiedChinese,
             _ => Self::English,
         }
     }
@@ -479,8 +491,13 @@ mod tests {
         let tags = |list: &[&str]| list.iter().map(|tag| tag.to_string()).collect::<Vec<_>>();
         assert_eq!(Language::choosing(&tags(&["ja-JP", "en-US"])), Language::Japanese);
         assert_eq!(Language::choosing(&tags(&["fr-FR", "ja"])), Language::Japanese);
+        assert_eq!(Language::choosing(&tags(&["zh-CN", "en-US"])), Language::SimplifiedChinese);
+        assert_eq!(Language::choosing(&tags(&["zh-Hans-CN"])), Language::SimplifiedChinese);
+        assert_eq!(Language::choosing(&tags(&["zh-SG"])), Language::SimplifiedChinese);
         assert_eq!(Language::choosing(&tags(&["en-GB", "ja-JP"])), Language::English);
         assert_eq!(Language::choosing(&tags(&["fr-FR"])), Language::English);
         assert_eq!(Language::choosing(&[]), Language::English);
+        assert_eq!(Language::choosing_with_override(Some("zh-Hans"), &tags(&["en-US"])), Language::SimplifiedChinese);
+        assert_eq!(Language::choosing_with_override(Some("system"), &tags(&["zh-CN"])), Language::SimplifiedChinese);
     }
 }

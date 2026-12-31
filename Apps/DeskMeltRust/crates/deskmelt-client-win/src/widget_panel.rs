@@ -261,6 +261,7 @@ fn create(connection: u32, over: HWND) -> Result<Panel> {
         let locale = match language {
             Language::English => w!("en-us"),
             Language::Japanese => w!("ja-jp"),
+            Language::SimplifiedChinese => w!("zh-cn"),
         };
         let format = dm_win::d2d::make_format(&write, w!("Segoe UI"), DWRITE_FONT_WEIGHT_NORMAL, 15.0, locale, true)?;
         unsafe {

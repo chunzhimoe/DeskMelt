@@ -7,3 +7,4 @@
 | 2026-12-31 | Phase 2 | 设备身份（Ed25519）、端到端加密通道（X25519+ChaCha20-Poly1305）与服务端 RBAC | [2026-12-31_phase2_device_auth_encryption.md](2026-12-31_phase2_device_auth_encryption.md) | `feat/easyapp` |
 | 2026-12-31 | Phase 3 | 应用目录扫描（含 Win10 LTSC 2021）、默认拒绝白名单与跨设备统一 App Center | [2026-12-31_phase3_app_sharing_center.md](2026-12-31_phase3_app_sharing_center.md) | `feat/easyapp` |
 | 2026-12-31 | Phase 4 | 无缝本地启动器（macOS `.app` / Windows `.lnk`）与静默启动流程 | [2026-12-31_phase4_local_launchers.md](2026-12-31_phase4_local_launchers.md) | `feat/easyapp` |
+| 2026-12-31 | Phase 5 | 简体中文（`zh-Hans`）全平台本地化、NSIS 简体中文与中英输入法修复 | [2026-12-31_phase5_zh_hans_localization.md](2026-12-31_phase5_zh_hans_localization.md) | `feat/easyapp` |

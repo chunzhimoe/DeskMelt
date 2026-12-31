@@ -1,7 +1,7 @@
 name: DeskMelt
 options:
   developmentLanguage: en
-  knownRegions: [en, ja]
+  knownRegions: [en, ja, zh-Hans]
   deploymentTarget:
     macOS: "15.0"
     iOS: "18.0"
@@ -86,7 +86,7 @@ targets:
       properties:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
-        CFBundleLocalizations: [en, ja]
+        CFBundleLocalizations: [en, ja, zh-Hans]
         CFBundleAllowMixedLocalizations: true
         CFBundleDisplayName: DeskMelt Server
         LSUIElement: true
@@ -182,7 +182,7 @@ targets:
       properties:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
-        CFBundleLocalizations: [en, ja]
+        CFBundleLocalizations: [en, ja, zh-Hans]
         CFBundleAllowMixedLocalizations: true
         CFBundleDisplayName: DeskMelt
         CFBundleURLTypes:
@@ -315,7 +315,7 @@ targets:
       properties:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
-        CFBundleLocalizations: [en, ja]
+        CFBundleLocalizations: [en, ja, zh-Hans]
         CFBundleAllowMixedLocalizations: true
         CFBundleDisplayName: DeskMelt
         CFBundleURLTypes:

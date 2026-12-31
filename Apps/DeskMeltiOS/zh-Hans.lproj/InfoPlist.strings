@@ -1,0 +1,2 @@
+"NSLocalNetworkUsageDescription" = "DeskMelt 需要访问本地网络以连接局域网或 EasyTier 虚拟网络中的远程主机。";
+"NSCameraUsageDescription" = "DeskMelt 需要使用相机扫描远程主机的配对二维码。";

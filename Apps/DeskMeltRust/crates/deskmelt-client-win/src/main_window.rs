@@ -661,6 +661,7 @@ fn try_create(language: Language, dark: bool, is_visible: bool) -> Result<()> {
     let locale = match language {
         Language::English => w!("en-us"),
         Language::Japanese => w!("ja-jp"),
+        Language::SimplifiedChinese => w!("zh-cn"),
     };
     let normal = DWRITE_FONT_WEIGHT_NORMAL;
     let semi_bold = DWRITE_FONT_WEIGHT_SEMI_BOLD;

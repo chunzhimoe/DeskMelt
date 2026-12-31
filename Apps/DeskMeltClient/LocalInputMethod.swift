@@ -110,10 +110,14 @@ extension RemoteContentView: @preconcurrency NSTextInputClient {
         [.underlineStyle, .underlineColor, .backgroundColor, .foregroundColor, .markedClauseSegment]
     }
 
-    /// Where the input method puts its candidate window: under the text being composed.
+    /// Where the input method puts its candidate window: under the text being composed, or at the remote caret
+    /// when macOS Pinyin/IME queries placement before marked text becomes visible.
     func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
         guard let window else { return .zero }
-        return window.convertToScreen(convert(markedTextView.frame, to: nil))
+        let anchor = markedTextView.isHidden
+            ? (caretRectInView() ?? NSRect(x: 24, y: 24, width: 1, height: 18))
+            : markedTextView.frame
+        return window.convertToScreen(convert(anchor, to: nil))
     }
 
     func characterIndex(for point: NSPoint) -> Int { NSNotFound }

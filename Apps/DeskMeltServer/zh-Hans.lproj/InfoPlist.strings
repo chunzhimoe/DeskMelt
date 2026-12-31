@@ -1,0 +1,2 @@
+"NSLocalNetworkUsageDescription" = "DeskMelt Server 需要访问本地网络以接收局域网或 EasyTier 虚拟网络中的客户端连接。";
+"NSAudioCaptureUsageDescription" = "当客户端请求远程音频时，DeskMelt Server 会捕获并传输此 Mac 的声音。";

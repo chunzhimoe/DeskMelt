@@ -12,10 +12,21 @@ use dm_core::localization::{Catalog, Localizer, fill, parse_catalog};
 use std::sync::OnceLock;
 
 const JAPANESE: &str = include_str!("../resources/locales/ja.json");
+const SIMPLIFIED_CHINESE: &str = include_str!("../resources/locales/zh-Hans.json");
 
 fn japanese() -> &'static Localizer {
     static LOCALIZER: OnceLock<Localizer> = OnceLock::new();
     LOCALIZER.get_or_init(|| Localizer::new(Catalog::new(), parse_catalog(JAPANESE).expect("valid Japanese catalog")))
+}
+
+fn simplified_chinese() -> &'static Localizer {
+    static LOCALIZER: OnceLock<Localizer> = OnceLock::new();
+    LOCALIZER.get_or_init(|| {
+        Localizer::new(
+            Catalog::new(),
+            parse_catalog(SIMPLIFIED_CHINESE).expect("valid Simplified Chinese catalog"),
+        )
+    })
 }
 
 /// A fixed sentence of the UI, kept as its English text (the catalog key) until it is shown.
@@ -28,9 +39,10 @@ impl Text {
         tr(language, self.0)
     }
 
-    /// Whether the Japanese catalog has this sentence (otherwise it shows in English).
+    /// Whether both the Japanese and Simplified Chinese catalogs have this sentence (otherwise it falls back to English).
     pub fn is_translated(self) -> bool {
         japanese().template(self.0).is_some_and(|sentence| !sentence.is_empty())
+            && simplified_chinese().template(self.0).is_some_and(|sentence| !sentence.is_empty())
     }
 
     /// The English sentence (the key).
@@ -44,6 +56,7 @@ pub fn tr(language: Language, english: &'static str) -> &'static str {
     match language {
         Language::English => english,
         Language::Japanese => japanese().template(english).unwrap_or(english),
+        Language::SimplifiedChinese => simplified_chinese().template(english).unwrap_or(english),
     }
 }
 
@@ -52,6 +65,7 @@ pub fn text(language: Language, english: &str, arguments: &[(&str, String)]) -> 
     match language {
         Language::English => fill(english, arguments),
         Language::Japanese => japanese().text(english, arguments),
+        Language::SimplifiedChinese => simplified_chinese().text(english, arguments),
     }
 }
 
@@ -63,9 +77,18 @@ mod tests {
 
     #[test]
     fn the_catalog_is_valid_and_each_translation_has_its_keys_arguments() {
-        let catalog = parse_catalog(JAPANESE).unwrap();
-        let problems = catalog_problems(None, &catalog);
-        assert!(problems.is_empty(), "{problems:?}");
+        let ja = parse_catalog(JAPANESE).unwrap();
+        let ja_problems = catalog_problems(None, &ja);
+        assert!(ja_problems.is_empty(), "ja: {ja_problems:?}");
+
+        let zh = parse_catalog(SIMPLIFIED_CHINESE).unwrap();
+        let zh_problems = catalog_problems(None, &zh);
+        assert!(zh_problems.is_empty(), "zh-Hans: {zh_problems:?}");
+
+        let missing_in_zh: Vec<&String> = ja.keys().filter(|k| !zh.contains_key(*k)).collect();
+        let extra_in_zh: Vec<&String> = zh.keys().filter(|k| !ja.contains_key(*k)).collect();
+        assert!(missing_in_zh.is_empty(), "missing in zh-Hans.json: {missing_in_zh:#?}");
+        assert!(extra_in_zh.is_empty(), "extra in zh-Hans.json: {extra_in_zh:#?}");
     }
 
     #[test]
@@ -74,7 +97,10 @@ mod tests {
         assert_eq!(english, "x.exe was not found next to DeskMelt.");
         let japanese = text(Language::Japanese, "{file} was not found next to DeskMelt.", &[("file", "x.exe".into())]);
         assert_eq!(japanese, "DeskMelt と同じ場所に x.exe が見つかりません。");
+        let chinese = text(Language::SimplifiedChinese, "{file} was not found next to DeskMelt.", &[("file", "x.exe".into())]);
+        assert_eq!(chinese, "在 DeskMelt 同级目录中未找到 x.exe。");
         assert_eq!(tr(Language::Japanese, "A sentence nobody translated"), "A sentence nobody translated");
+        assert_eq!(tr(Language::SimplifiedChinese, "A sentence nobody translated"), "A sentence nobody translated");
     }
 
     /// The string literal after the first argument of each `localized::<function>(` call in `source`, or for
@@ -137,22 +163,28 @@ mod tests {
 
     #[test]
     fn every_sentence_the_sources_look_up_is_a_key() {
-        let catalog = parse_catalog(JAPANESE).unwrap();
+        let ja_catalog = parse_catalog(JAPANESE).unwrap();
+        let zh_catalog = parse_catalog(SIMPLIFIED_CHINESE).unwrap();
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let mut files = Vec::new();
         for name in ["dm-client-core/src", "deskmelt-client-win/src", "dm-android/src"] {
             rust_files(&crates.join(name), &mut files);
         }
-        let mut missing = Vec::new();
+        let mut missing_ja = Vec::new();
+        let mut missing_zh = Vec::new();
         for path in files.iter().filter(|path| !path.ends_with("localized.rs")) {
             let source = std::fs::read_to_string(path).unwrap();
             let keys = ["tr", "text", "Text"].into_iter().flat_map(|function| looked_up(&source, function));
             for key in keys {
-                if !catalog.contains_key(&key) {
-                    missing.push(format!("{}: {key}", path.display()));
+                if !ja_catalog.contains_key(&key) {
+                    missing_ja.push(format!("{}: {key}", path.display()));
+                }
+                if !zh_catalog.contains_key(&key) {
+                    missing_zh.push(format!("{}: {key}", path.display()));
                 }
             }
         }
-        assert!(missing.is_empty(), "not in resources/locales/ja.json: {missing:#?}");
+        assert!(missing_ja.is_empty(), "not in resources/locales/ja.json: {missing_ja:#?}");
+        assert!(missing_zh.is_empty(), "not in resources/locales/zh-Hans.json: {missing_zh:#?}");
     }
 }

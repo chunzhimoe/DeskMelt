@@ -50,6 +50,7 @@ impl Formats {
         let locale = match language {
             Language::English => w!("en-us"),
             Language::Japanese => w!("ja-jp"),
+            Language::SimplifiedChinese => w!("zh-cn"),
         };
         let normal = DWRITE_FONT_WEIGHT_NORMAL;
         let semi = DWRITE_FONT_WEIGHT_SEMI_BOLD;

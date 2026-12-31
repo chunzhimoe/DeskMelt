@@ -78,27 +78,37 @@ Var AppFolder
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "Japanese"
+!insertmacro MUI_LANGUAGE "SimpChinese"
 
 LangString StillRunning ${LANG_ENGLISH} "${NAME} is running. Quit it, then click Retry."
 LangString StillRunning ${LANG_JAPANESE} "${NAME} が起動しています。終了してから［再試行］をクリックしてください。"
+LangString StillRunning ${LANG_SIMPCHINESE} "${NAME} 正在运行。请先退出，然后点击“重试”。"
 LangString Waiting ${LANG_ENGLISH} "Waiting for ${NAME} to quit…"
 LangString Waiting ${LANG_JAPANESE} "${NAME} の終了を待っています…"
+LangString Waiting ${LANG_SIMPCHINESE} "正在等待 ${NAME} 退出…"
 
 !ifdef SERVICE
 LangString Component ${LANG_ENGLISH} "Control of administrator windows"
 LangString Component ${LANG_JAPANESE} "管理者のウィンドウの操作"
+LangString Component ${LANG_SIMPCHINESE} "控制管理员权限窗口"
 LangString AboutApp ${LANG_ENGLISH} "Shares the windows of this PC with your other devices."
 LangString AboutApp ${LANG_JAPANESE} "この PC のウィンドウを、ほかの端末から使えるようにします。"
+LangString AboutApp ${LANG_SIMPCHINESE} "将此电脑的窗口共享给您的其他设备。"
 LangString AboutComponent ${LANG_ENGLISH} "Lets connected devices control administrator windows and User Account Control prompts, once you allow it in the server's settings. Every update then asks for an administrator."
 LangString AboutComponent ${LANG_JAPANESE} "管理者のウィンドウとユーザー アカウント制御を、接続した端末から操作できるようにします。使うには、サーバの設定での許可も必要です。更新のたびに、管理者の承認が必要になります。"
+LangString AboutComponent ${LANG_SIMPCHINESE} "在服务器设置中允许后，已连接的设备可控制管理员窗口和用户账户控制提示。此后每次更新都需要管理员批准。"
 LangString AsAdministrator ${LANG_ENGLISH} "Waiting for an administrator's approval…"
 LangString AsAdministrator ${LANG_JAPANESE} "管理者の承認を待っています…"
+LangString AsAdministrator ${LANG_SIMPCHINESE} "正在等待管理员批准…"
 LangString Refused ${LANG_ENGLISH} "An administrator did not approve the change. Nothing was changed."
 LangString Refused ${LANG_JAPANESE} "管理者の承認が得られませんでした。何も変更していません。"
+LangString Refused ${LANG_SIMPCHINESE} "管理员未批准此更改，未做任何修改。"
 LangString ElevatedFailed ${LANG_ENGLISH} "The files in Program Files could not be changed."
 LangString ElevatedFailed ${LANG_JAPANESE} "Program Files のファイルを変更できませんでした。"
+LangString ElevatedFailed ${LANG_SIMPCHINESE} "无法修改 Program Files 中的文件。"
 LangString NoService ${LANG_ENGLISH} "${NAME} was installed, but the control of administrator windows does not work. Restart Windows and install again."
 LangString NoService ${LANG_JAPANESE} "${NAME} はインストールしましたが、管理者のウィンドウの操作は使えません。Windows を再起動してから、もう一度インストールしてください。"
+LangString NoService ${LANG_SIMPCHINESE} "已安装 ${NAME}，但管理员窗口控制功能无法工作。请重启 Windows 后重新安装。"
 
 ; The list of the components page. The last section does the work, after what is chosen here.
 Section "${NAME}" SEC_APP

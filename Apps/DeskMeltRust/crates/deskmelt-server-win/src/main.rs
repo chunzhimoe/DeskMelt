@@ -42,6 +42,7 @@ fn main() {
             Settings::default()
         }
     };
+    deskmelt_server::localization::set_language_override(settings.language.clone());
     // First-run setup guide (matching Mac `ServerController.opensSetupAtLaunch`): opens automatically until
     // "Done" is clicked, except for named test instances (`--instance`) and `-DMNoWelcome`.
     let opens_setup = config::opens_setup_at_launch(&settings, &arguments);

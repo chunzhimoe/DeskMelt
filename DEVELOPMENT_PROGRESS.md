@@ -14,7 +14,7 @@
 | **Phase 2** | 设备身份、端到端加密与 RBAC | **PASS** | `P-device-identity`、`P-secure-channel`、`P-device-permissions`、Swift `CryptoKit`↔Rust 按位黄金向量、`EAPP\x01` 双向认证加密、公钥固定防 MITM、服务端 RBAC 与即时吊销、Win10 LTSC 2021 审计（1,373 Rust 测试 + MSVC 全工作区检查 + Swift `DMClient` 编译 + 78 条 parity 全部通过） |
 | **Phase 3** | 应用目录、白名单与 App Center | **PASS** | `P-app-sharing-policy` 默认拒绝白名单、macOS `AppCatalog` + Win10 LTSC 2021 5 层应用扫描、服务端严格过滤与双端统一 App Center（1,383 Rust 测试 + MSVC 全工作区与 `--tests` 检查 + Swift `DMClient` 编译 + 79 条 parity 全部通过） |
 | **Phase 4** | 无缝本地启动与代理应用 | **PASS** | macOS `~/Applications/EasyApp/*.app` Spotlight 代理与 `MenuBarExtra`、Windows 桌面/开始菜单 `.lnk`（`IShellLinkW` + `AppUserModelID`）、双端静默启动状态机与原生告警（1,388 Rust 测试 + MSVC 全工作区与 `--tests` 检查 + Swift `DMClient` 编译 + 79 条 parity 全部通过） |
-| **Phase 5** | 简体中文（`zh-Hans`）全平台本地化 | **TODO** | Apple `zh-Hans.lproj` + Rust `zh-Hans.json` + 修复 `choose()` `zh-CN` 匹配 |
+| **Phase 5** | 简体中文（`zh-Hans`）全平台本地化 | **PASS** | Apple `zh-Hans.lproj`（785 键）+ Rust 服务端/客户端 `zh-Hans.json`（208/430 键）+ `choose()` `zh-CN` 归一化修复 + DirectWrite `zh-cn` + NSIS `SimpChinese` + macOS 拼音 IME 两项修复（1,388 Rust 测试 + MSVC 全工作区检查 + `plutil` + Swift `DMClient` 编译 + 79 条 parity 全部通过） |
 | **Phase 6** | 诚实三模式输入隔离 | **TODO** | Mode 3 Read-Only + Mode 1A/1B Background Best-Effort + Mode 2 Local-User Guard |
 | **Phase 7** | 剪贴板、文件传输与音视频性能调优 | **TODO** | EasyTier P2P/Relay 弱网自适应、传输体验优化 |
 | **Phase 8** | CI/CD、跨平台打包与 4 设备联调 | **TODO** | GitHub Actions macOS Xcode + Windows NSIS + 4 设备端到端验收 |
@@ -97,6 +97,20 @@
 | SwiftPM 核心库编译 | `swift build --package-path Packages/DeskMeltKit --target DMClient` & `--target DMTheme` | **PASS** | 编译通过 |
 | Swift 语法解析检查 | `swiftc -parse -swift-version 6`（全部 6 个修改/新增 Swift App 与 `DMClientUI` 文件） | **PASS** | 0 errors |
 | Xcode App / Spotlight / Windows COM `.lnk` 运行时 | — | **UNVERIFIED (环境限制)** | 延后至完整 Xcode / GitHub Actions macOS Runner 及 Windows 10 LTSC 2021 真机验证 |
+
+---
+
+## Phase 5 验收实录（2026-12-31）
+
+| 检查项 | 命令 | 结果 | 说明 |
+|---|---|---|---|
+| 跨语言逻辑一致性 | `python3 scripts/check-logic-parity.py` | **PASS** | `79 entries, 0 errors, 0 warnings` |
+| 多端文案一致性 | `python3 scripts/check-android-strings.py` | **PASS** | 退出码 0；`401 shared and the same, 0 different, 0 missing ja`（苹果 785 英文词条；`main_view.rs` 单测样例触发 2 条良性 `WARN`） |
+| Apple 词库语法校验 | `plutil -lint`（全部 7 个 `.strings` / `.stringsdict`） | **PASS** | 全部 OK |
+| Rust 全工作区单测 | `cargo +1.95-aarch64-apple-darwin test --manifest-path Apps/DeskMeltRust/Cargo.toml --workspace --locked --offline` | **PASS** | **1,388 passed, 0 failed, 0 ignored**（含 `choose()` 归一化与 `zh-Hans.json` 100% 键/占位符校验） |
+| Windows 全工作区及测试交叉检查 | `cargo +1.95-aarch64-apple-darwin check --manifest-path Apps/DeskMeltRust/Cargo.toml --workspace --tests --target x86_64-pc-windows-msvc --locked --offline` | **PASS** | 0 errors, 0 warnings |
+| SwiftPM 核心库编译与语法检查 | `swift build --target DMClient`/`DMTheme` + `swiftc -parse`（`KeyboardForwarder.swift`/`LocalInputMethod.swift`） | **PASS** | 0 errors |
+| Xcode App / 实机拼音 IME / NSIS 编译 | — | **UNVERIFIED (环境限制)** | 延后至完整 Xcode / GitHub Actions Runner 及 Windows 10 LTSC 2021 真机验证 |
 
 ---
 

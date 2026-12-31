@@ -80,10 +80,12 @@ impl PairingCodeStore for CredentialCodes {
     }
 }
 
-/// The language of the user interface: the first of the user's UI languages that the client has (Japanese or English),
-/// chosen as the server chooses its catalogs (`dm_core::localization::choose`); English when none is.
+/// The language of the user interface: honors an explicit `language` override in `settings.json` (e.g. `"zh-Hans"`,
+/// `"en"`, `"ja"`), otherwise picks the first of the user's UI languages that the client supports (`zh-Hans`, `ja`,
+/// `en`); English when none matches.
 pub fn language() -> Language {
-    Language::choosing(&dm_win::locale::preferred_ui_languages())
+    let override_tag = dm_client_core::settings::ClientSettings::load(&settings_path()).language;
+    Language::choosing_with_override(override_tag.as_deref(), &dm_win::locale::preferred_ui_languages())
 }
 
 /// Whether Windows says the keyboard is a Japanese one (`GetKeyboardType`: 7 is Japanese). A PC with its own US keyboard

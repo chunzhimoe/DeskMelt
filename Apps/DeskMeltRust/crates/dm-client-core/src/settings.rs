@@ -183,6 +183,9 @@ pub struct ClientSettings {
     pub shows_welcome_on_launch: bool,
     /// The hints already shown once (`onboarding::Hint::name`); names of a newer build are kept.
     pub seen_hints: Vec<String>,
+    /// Optional explicit UI language override (`"zh-Hans"`, `"en"`, `"ja"`, or `None` for system UI language).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
 }
 
 impl Default for ClientSettings {
@@ -223,6 +226,7 @@ impl Default for ClientSettings {
             screen_keyboard_style: crate::on_screen_keyboard_layout::Style::default(),
             shows_welcome_on_launch: true,
             seen_hints: Vec::new(),
+            language: None,
         }
     }
 }

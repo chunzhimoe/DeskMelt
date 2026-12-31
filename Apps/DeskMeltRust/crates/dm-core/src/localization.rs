@@ -27,8 +27,17 @@ impl Localizer {
     /// Of `catalogs` (language tag, JSON), the one `languages` choose (`choose`); the first catalog is the fallback and
     /// the choice when none is supported. Panics on a catalog that is not valid JSON (they are compiled in).
     pub fn choosing(catalogs: &[(&str, &str)], languages: &[String]) -> Self {
+        Self::choosing_with_override(catalogs, None, languages)
+    }
+
+    /// Like [`Localizer::choosing`], honoring an optional explicit language preference override (e.g. `"zh-Hans"`).
+    pub fn choosing_with_override(
+        catalogs: &[(&str, &str)],
+        preferred_override: Option<&str>,
+        languages: &[String],
+    ) -> Self {
         let tags: Vec<&str> = catalogs.iter().map(|(tag, _)| *tag).collect();
-        let chosen = choose(languages, &tags).unwrap_or(0);
+        let chosen = choose_with_override(preferred_override, languages, &tags).unwrap_or(0);
         let read = |index: usize| parse_catalog(catalogs[index].1).unwrap_or_else(|error| panic!("catalog {}: {error}", catalogs[index].0));
         Self::new(read(0), read(chosen))
     }
@@ -77,14 +86,52 @@ pub fn catalog_problems(reference: Option<&Catalog>, catalog: &Catalog) -> Vec<S
     problems
 }
 
-/// Which of `supported` (language tags such as `en`, `ja`) the user's UI languages, most preferred first, choose: the first
-/// one that is supported exactly (`ja-jp`) or by its language (`ja-JP` → `ja`). `None` when none is.
+/// Which of `supported` (language tags such as `en`, `ja`, `zh-hans`) the user's UI languages, most preferred first,
+/// choose: exact match first (`ja-jp`, `zh-hans`), then Simplified/Traditional Chinese script normalization
+/// (`zh-CN`, `zh-SG`, `zh-Hans`, `zh-Hans-CN`, `zh-Hans-SG`, `zh-CHS`, bare `zh` → `zh-hans`;
+/// `zh-TW`, `zh-HK`, `zh-MO`, `zh-Hant*`, `zh-CHT` → `zh-hant`), then primary language subtag (`ja-JP` → `ja`).
+/// `None` when none is supported.
 pub fn choose(languages: &[String], supported: &[&str]) -> Option<usize> {
     languages.iter().find_map(|language| {
-        let normalized = language.to_ascii_lowercase().replace('_', "-");
-        let base = normalized.split('-').next().unwrap_or("");
-        supported.iter().position(|tag| *tag == normalized).or_else(|| supported.iter().position(|tag| *tag == base))
+        let normalized = language.trim().to_ascii_lowercase().replace('_', "-");
+        if normalized.is_empty() {
+            return None;
+        }
+        if let Some(pos) = supported.iter().position(|tag| tag.eq_ignore_ascii_case(&normalized)) {
+            return Some(pos);
+        }
+        let subtags: Vec<&str> = normalized.split('-').filter(|part| !part.is_empty()).collect();
+        let base = *subtags.first()?;
+        if base == "zh" {
+            let is_traditional = subtags
+                .iter()
+                .skip(1)
+                .any(|sub| matches!(*sub, "hant" | "tw" | "hk" | "mo" | "cht"));
+            let script_tag = if is_traditional { "zh-hant" } else { "zh-hans" };
+            if let Some(pos) = supported.iter().position(|tag| tag.eq_ignore_ascii_case(script_tag)) {
+                return Some(pos);
+            }
+            return supported.iter().position(|tag| tag.eq_ignore_ascii_case("zh"));
+        }
+        supported.iter().position(|tag| tag.eq_ignore_ascii_case(base))
     })
+}
+
+/// Resolves the chosen catalog index honoring an optional explicit user language override (e.g. `"zh-Hans"`, `"en"`,
+/// `"ja"`), falling back to `system_languages` when the override is unset, `"system"`, `"auto"`, or unsupported.
+pub fn choose_with_override(
+    preferred_override: Option<&str>,
+    system_languages: &[String],
+    supported: &[&str],
+) -> Option<usize> {
+    if let Some(override_tag) = preferred_override.map(str::trim).filter(|s| {
+        !s.is_empty() && !s.eq_ignore_ascii_case("system") && !s.eq_ignore_ascii_case("auto")
+    }) {
+        if let Some(pos) = choose(&[override_tag.to_string()], supported) {
+            return Some(pos);
+        }
+    }
+    choose(system_languages, supported)
 }
 
 /// `template` with each `{name}` replaced by its argument. The template is read once, so an argument that holds braces is
@@ -116,13 +163,30 @@ mod tests {
 
     #[test]
     fn the_first_supported_language_by_region_or_language() {
-        let supported = ["en", "ja"];
+        let supported = ["en", "ja", "zh-hans"];
         assert_eq!(choose(&tags(&["ja-JP"]), &supported), Some(1));
         assert_eq!(choose(&tags(&["fr-FR", "ja-JP"]), &supported), Some(1));
         assert_eq!(choose(&tags(&["en-US", "ja"]), &supported), Some(0));
         assert_eq!(choose(&tags(&["ja_JP"]), &supported), Some(1));
         assert_eq!(choose(&tags(&["fr"]), &supported), None);
         assert_eq!(choose(&[], &supported), None);
+
+        // Simplified Chinese BCP-47 and Windows UI tags all resolve to "zh-hans".
+        for zh_tag in ["zh", "zh-CN", "zh_CN", "zh-SG", "zh-Hans", "zh-Hans-CN", "zh-Hans-SG", "zh-CHS"] {
+            assert_eq!(choose(&tags(&[zh_tag]), &supported), Some(2), "{zh_tag}");
+        }
+        // Traditional Chinese tags do not falsely match zh-hans when zh-hant is absent,
+        // and match zh-hant cleanly when present.
+        assert_eq!(choose(&tags(&["zh-TW"]), &supported), None);
+        assert_eq!(choose(&tags(&["zh-HK", "en-US"]), &supported), Some(0));
+        assert_eq!(choose(&tags(&["zh-Hant-TW"]), &["en", "zh-hans", "zh-hant"]), Some(2));
+        assert_eq!(choose(&tags(&["zh-TW"]), &["en", "zh-hans", "zh-hant"]), Some(2));
+
+        // Explicit language override takes precedence over system UI languages.
+        assert_eq!(choose_with_override(Some("zh-Hans"), &tags(&["en-US"]), &supported), Some(2));
+        assert_eq!(choose_with_override(Some("en"), &tags(&["zh-CN"]), &supported), Some(0));
+        assert_eq!(choose_with_override(Some("system"), &tags(&["ja-JP"]), &supported), Some(1));
+        assert_eq!(choose_with_override(None, &tags(&["zh-CN"]), &supported), Some(2));
     }
 
     fn catalog(pairs: &[(&str, &str)]) -> Catalog {

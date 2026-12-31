@@ -142,6 +142,9 @@ pub struct Settings {
     pub app_sharing_policy: AppSharingPolicy,
     /// User-manually-added local `.exe` paths scanned alongside Start Menu, Desktop, and Registry apps.
     pub custom_shared_apps: Vec<String>,
+    /// Optional explicit UI language override (`"zh-Hans"`, `"en"`, `"ja"`, or `None` for system UI language).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
 }
 
 impl Default for Settings {
@@ -170,6 +173,7 @@ impl Default for Settings {
             allow_legacy_plaintext_on_tailscale: false,
             app_sharing_policy: AppSharingPolicy::default(),
             custom_shared_apps: Vec::new(),
+            language: None,
         }
     }
 }
