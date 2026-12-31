@@ -11,3 +11,4 @@
 | 2026-12-31 | Phase 6 | 诚实三模式输入隔离、本机共存守护、macOS 探针与应用兼容性矩阵 | [2026-12-31_phase6_input_isolation.md](2026-12-31_phase6_input_isolation.md) | `feat/easyapp` |
 | 2026-12-31 | Phase 7 | Win10 LTSC 音频回退、多主机剪贴板隔离、文件冲突/续传策略与性能遥测 | [2026-12-31_phase7_transfer_audio_perf.md](2026-12-31_phase7_transfer_audio_perf.md) | `feat/easyapp` |
 | 2026-12-31 | Phase 8 | 跨平台 CI/Release 工作流、打包脚本、全套交付文档、MIT 合规与测试报告 | [2026-12-31_phase8_ci_docs_release.md](2026-12-31_phase8_ci_docs_release.md) | `feat/easyapp` |
+| 2026-12-31 | Build Fix | 支持本机 CLT 打包 macOS arm64 `.app` 与修复 Windows `makensis.exe` 路径分隔符 | [2026-12-31_local_macos_clt_and_win_nsis_fix.md](2026-12-31_local_macos_clt_and_win_nsis_fix.md) | `feat/easyapp` |

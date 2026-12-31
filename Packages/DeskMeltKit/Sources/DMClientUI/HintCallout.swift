@@ -3,10 +3,17 @@ import DMLocalization
 import DMTheme
 import SwiftUI
 
+private struct AllowsMainScreenHintsKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
 extension EnvironmentValues {
     /// Whether the main screen may show its hint now (G-80): the app sets it, false while a sheet or the stage covers the
     /// screen and in UI tests (`-DMNoWelcome`), so that a hint is not marked seen where nobody can read it.
-    @Entry public var allowsMainScreenHints = false
+    public var allowsMainScreenHints: Bool {
+        get { self[AllowsMainScreenHintsKey.self] }
+        set { self[AllowsMainScreenHintsKey.self] = newValue }
+    }
 }
 
 extension OnboardingHint {

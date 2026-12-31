@@ -3,9 +3,16 @@ import DMLocalization
 import DMTheme
 import SwiftUI
 
+private struct ShowWelcomeKey: EnvironmentKey {
+    static var defaultValue: (() -> Void)? { nil }
+}
+
 extension EnvironmentValues {
     /// Opens the welcome tutorial (Settings › General's "Show Tutorial…"); set by the app that shows it.
-    @Entry public var showWelcome: (() -> Void)?
+    public var showWelcome: (() -> Void)? {
+        get { self[ShowWelcomeKey.self] }
+        set { self[ShowWelcomeKey.self] = newValue }
+    }
 }
 
 /// Requests that come from outside the main screen (the tutorial's "Add Server…"), for `MainView` to act on.

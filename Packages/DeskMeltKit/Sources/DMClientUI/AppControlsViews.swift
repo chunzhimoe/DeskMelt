@@ -23,9 +23,16 @@ public struct AppControlsLive {
     }
 }
 
+private struct AppControlsLiveKey: EnvironmentKey {
+    static var defaultValue: ((String) -> AppControlsLive?)? { nil }
+}
+
 extension EnvironmentValues {
     /// The live hooks of the app with this key (`KeyPaletteLibrary.appKey`) while input goes to it; nil otherwise.
-    @Entry public var appControlsLive: ((String) -> AppControlsLive?)?
+    public var appControlsLive: ((String) -> AppControlsLive?)? {
+        get { self[AppControlsLiveKey.self] }
+        set { self[AppControlsLiveKey.self] = newValue }
+    }
 }
 
 /// Everything remembered for one remote app (G-95, iPad and iPhone): its touch mode, key palette and game controller.

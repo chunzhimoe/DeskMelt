@@ -100,7 +100,7 @@ final class StreamPipeline: @unchecked Sendable {
     private var lastResize = Date.distantPast
     private var statsTimer: DispatchSourceTimer?
     private var stats = Counters()
-    private var perfAggregator: PerfStatsAggregator
+    private var perfAggregator = PerfStatsAggregator()
     private let latestPerf = Mutex<StreamPerfSnapshot?>(nil)
     private var scaleController: CaptureScaleController
     /// The server-side cap: the server display's scale, lowered to 1 on Intel Macs (`EncodingProfile.scale`).

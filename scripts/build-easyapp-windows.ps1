@@ -243,6 +243,18 @@ if (-not $SkipInstaller -and $MakensisPath) {
             Copy-Item -Force (Join-Path $BinStage $exe) (Join-Path $filesDir $exe)
         }
 
+        # packaging/windows/deskmelt.nsi uses POSIX '/' path separators inside "${ROOT}/..." and "${FILES}/..."
+        # because upstream scripts/build-windows-installer.sh runs makensis on macOS/Linux. Native Windows
+        # makensis.exe splits File paths on '\' only, so normalize those paths to '\' in a temporary UTF-8+BOM
+        # copy (preserving SimpChinese/Japanese LangStrings without modifying the tracked .nsi file).
+        $nsiRaw = [System.IO.File]::ReadAllText($NsiScript, [System.Text.UTF8Encoding]::new($false))
+        $nsiWin = [regex]::Replace($nsiRaw, '"(\$\{(?:ROOT|FILES)\}/[^"]+)"', {
+            param($m)
+            '"' + ($m.Groups[1].Value -replace '/', '\') + '"'
+        })
+        $winNsiScript = Join-Path $nsisWork "deskmelt.nsi"
+        [System.IO.File]::WriteAllText($winNsiScript, $nsiWin, [System.Text.UTF8Encoding]::new($true))
+
         $serverInstaller = Join-Path $OutputDir "DeskMelt-Server-$Version-windows-x64-setup.exe"
         $clientInstaller = Join-Path $OutputDir "DeskMelt-$Version-windows-x64-setup.exe"
 
@@ -256,7 +268,7 @@ if (-not $SkipInstaller -and $MakensisPath) {
             "-DFILES=$filesDir",
             "-DROOT=$RepoRoot",
             "-DOUTPUT=$serverInstaller",
-            $NsiScript
+            $winNsiScript
         )
 
         Write-Host "    Creating $clientInstaller..."
@@ -269,7 +281,7 @@ if (-not $SkipInstaller -and $MakensisPath) {
             "-DFILES=$filesDir",
             "-DROOT=$RepoRoot",
             "-DOUTPUT=$clientInstaller",
-            $NsiScript
+            $winNsiScript
         )
     } finally {
         Remove-Item -Recurse -Force $nsisWork -ErrorAction SilentlyContinue

@@ -20,9 +20,16 @@ public struct CapturedKey: Equatable, Sendable {
 /// responder), tells `onKey` the key and keeps it from anything else. DMClientUI has no AppKit or UIKit, so the apps make it.
 public typealias KeyCaptureProvider = @MainActor (_ isActive: Bool, _ onKey: @escaping (CapturedKey) -> Void) -> AnyView
 
+private struct KeyCaptureKey: EnvironmentKey {
+    static var defaultValue: KeyCaptureProvider? { nil }
+}
+
 extension EnvironmentValues {
     /// Set by the app that can capture keys; the key mapping screen offers pressing a key only then.
-    @Entry public var keyCapture: KeyCaptureProvider?
+    public var keyCapture: KeyCaptureProvider? {
+        get { self[KeyCaptureKey.self] }
+        set { self[KeyCaptureKey.self] = newValue }
+    }
 }
 
 /// Settings › Keyboard › Key Mapping (G-64 / I-44): which keys of the keyboard attached to this device are sent as other keys

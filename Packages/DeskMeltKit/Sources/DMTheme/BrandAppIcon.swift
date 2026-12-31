@@ -31,9 +31,18 @@ public struct BrandAppIcon: View {
         .accessibilityHidden(true)
     }
 
+    private static let resourceBundle: Bundle = {
+        if let url = Bundle.main.resourceURL?.appendingPathComponent("DeskMeltKit_DMTheme.bundle"),
+           let bundle = Bundle(url: url)
+        {
+            return bundle
+        }
+        return .module
+    }()
+
     /// The icon's picture, read once; nil if the resource cannot be read.
     static let picture: CGImage? = {
-        guard let url = Bundle.module.url(forResource: "BrandAppIcon", withExtension: "png"),
+        guard let url = resourceBundle.url(forResource: "BrandAppIcon", withExtension: "png"),
               let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         return CGImageSourceCreateImageAtIndex(source, 0, nil)
     }()

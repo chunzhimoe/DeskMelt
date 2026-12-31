@@ -2,11 +2,18 @@ import DMLocalization
 import DMTheme
 import SwiftUI
 
+private struct RomanInputOnlyKey: EnvironmentKey {
+    static var defaultValue: (@MainActor (Bool) -> Void)? { nil }
+}
+
 extension EnvironmentValues {
     /// Set by an app that can keep a text field to Roman input sources (the Mac): called with true when the six boxes
     /// get the focus and false when they lose it, so that a Japanese input method does not turn the digits into
     /// full-width ones waiting for Return.
-    @Entry public var romanInputOnly: (@MainActor (Bool) -> Void)?
+    public var romanInputOnly: (@MainActor (Bool) -> Void)? {
+        get { self[RomanInputOnlyKey.self] }
+        set { self[RomanInputOnlyKey.self] = newValue }
+    }
 }
 
 /// Six rounded boxes for the six digits "Pair with Code" shows on a server (G-94), one digit each, digits only. A field

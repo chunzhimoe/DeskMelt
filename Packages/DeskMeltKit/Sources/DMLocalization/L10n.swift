@@ -40,11 +40,22 @@ public enum L10n {
         return String(format: template, arguments: arguments)
     }
 
+    /// Resolves the localization bundle from the host `.app`'s `Contents/Resources/` first (for standalone CLT
+    /// and Xcode app bundles), falling back to SwiftPM's `Bundle.module` for package tests and CLI tools.
+    private static let resourceBundle: Bundle = {
+        if let url = Bundle.main.resourceURL?.appendingPathComponent("DeskMeltKit_DMLocalization.bundle"),
+           let bundle = Bundle(url: url)
+        {
+            return bundle
+        }
+        return .module
+    }()
+
     static func bundle(for language: String?) -> Bundle {
-        guard let language else { return .module }
+        guard let language else { return resourceBundle }
         let match = preferredLanguage(language)
-        guard let path = Bundle.module.path(forResource: match, ofType: "lproj"),
-              let bundle = Bundle(path: path) else { return .module }
+        guard let path = resourceBundle.path(forResource: match, ofType: "lproj"),
+              let bundle = Bundle(path: path) else { return resourceBundle }
         return bundle
     }
 
@@ -61,13 +72,13 @@ public enum L10n {
         guard let language else {
             let systemPreferred = Locale.preferredLanguages.map(normalizeLanguageTag)
             if !systemPreferred.isEmpty {
-                return Bundle.preferredLocalizations(from: Bundle.module.localizations,
+                return Bundle.preferredLocalizations(from: resourceBundle.localizations,
                                                      forPreferences: systemPreferred + ["en"]).first ?? "en"
             }
-            return Bundle.module.preferredLocalizations.first ?? "en"
+            return resourceBundle.preferredLocalizations.first ?? "en"
         }
         let normalized = normalizeLanguageTag(language)
-        return Bundle.preferredLocalizations(from: Bundle.module.localizations,
+        return Bundle.preferredLocalizations(from: resourceBundle.localizations,
                                              forPreferences: [normalized, "en"]).first ?? "en"
     }
 }

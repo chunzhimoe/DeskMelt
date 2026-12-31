@@ -14,8 +14,15 @@ public struct QRScanner {
     }
 }
 
+private struct QRScannerKey: EnvironmentKey {
+    static var defaultValue: QRScanner? { nil }
+}
+
 extension EnvironmentValues {
-    @Entry public var qrScanner: QRScanner?
+    public var qrScanner: QRScanner? {
+        get { self[QRScannerKey.self] }
+        set { self[QRScannerKey.self] = newValue }
+    }
 }
 
 /// Adds a server by host name (or a Mac picked from the tailnet), port and the six digits "Pair with Code" shows on the

@@ -2,11 +2,18 @@ import DMInput
 import DMLocalization
 import SwiftUI
 
+private struct KeyboardIdentificationCaptureKey: EnvironmentKey {
+    static var defaultValue: KeyCaptureProvider? { nil }
+}
+
 extension EnvironmentValues {
     /// Set by the app that can capture keys for "Identify Keyboard": like `keyCapture`, but the keys are given as they are, without
     /// telling the app what the keyboard is (pressing ろ on the screen proves nothing about the keyboard, and the screen starts
     /// the findings over). The screen offers the question only where it is set.
-    @Entry public var keyboardIdentificationCapture: KeyCaptureProvider?
+    public var keyboardIdentificationCapture: KeyCaptureProvider? {
+        get { self[KeyboardIdentificationCaptureKey.self] }
+        set { self[KeyboardIdentificationCaptureKey.self] = newValue }
+    }
 }
 
 extension KeyboardIdentificationRecord {

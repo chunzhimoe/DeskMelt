@@ -797,7 +797,7 @@ final class RemoteContentView: NSView {
     }
 
     /// `remoteCaret` in this view's coordinates, following the video's scale and place.
-    private func caretRectInView() -> NSRect? {
+    func caretRectInView() -> NSRect? {
         guard let caret = remoteCaret, let scale = videoScale() else { return nil }
         let video = CGSize(width: videoAspectSize.width * scale, height: videoAspectSize.height * scale)
         let origin = videoCanvasSize == nil

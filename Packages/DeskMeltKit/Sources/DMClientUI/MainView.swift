@@ -5,18 +5,53 @@ import DMTheme
 import DMTransport
 import SwiftUI
 
+private struct OpenClientSettingsKey: EnvironmentKey {
+    static var defaultValue: (() -> Void)? { nil }
+}
+
+private struct StartControlsOnlyKey: EnvironmentKey {
+    static var defaultValue: ((HostConnection) -> Void)? { nil }
+}
+
+private struct MainToolbarExtraKey: EnvironmentKey {
+    static var defaultValue: AnyView? { nil }
+}
+
+private struct IsMainScreenCoveredKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+private struct LocalLauncherBridgeKey: EnvironmentKey {
+    static var defaultValue: (any LocalLauncherBridge)? { nil }
+}
+
 extension EnvironmentValues {
     /// Opens the settings from the main screen's gear (iPad / iPhone: the settings sheet; the Mac has `SettingsLink`).
-    @Entry public var openClientSettings: (() -> Void)?
+    public var openClientSettings: (() -> Void)? {
+        get { self[OpenClientSettingsKey.self] }
+        set { self[OpenClientSettingsKey.self] = newValue }
+    }
     /// Turns this device into the server's keyboard, trackpad and game pad (G-118); nil where the app has none on its screen.
-    @Entry public var startControlsOnly: ((HostConnection) -> Void)?
+    public var startControlsOnly: ((HostConnection) -> Void)? {
+        get { self[StartControlsOnlyKey.self] }
+        set { self[StartControlsOnlyKey.self] = newValue }
+    }
     /// Another button beside the gear (the iPad's "Windows (n)", the way back to the stage while windows are open).
-    @Entry public var mainToolbarExtra: AnyView?
+    public var mainToolbarExtra: AnyView? {
+        get { self[MainToolbarExtraKey.self] }
+        set { self[MainToolbarExtraKey.self] = newValue }
+    }
     /// Whether something covers the main screen (the iPad's stage). Its search field is then disabled: hidden under the stage it
     /// still took the focus from the stage's text field when the software keyboard's Tab key looked for the next field (I-20).
-    @Entry public var isMainScreenCovered = false
+    public var isMainScreenCovered: Bool {
+        get { self[IsMainScreenCoveredKey.self] }
+        set { self[IsMainScreenCoveredKey.self] = newValue }
+    }
     /// Platform bridge for creating, revealing, and removing standalone local `.app` launchers in `~/Applications/EasyApp/`.
-    @Entry public var localLauncherBridge: (any LocalLauncherBridge)?
+    public var localLauncherBridge: (any LocalLauncherBridge)? {
+        get { self[LocalLauncherBridgeKey.self] }
+        set { self[LocalLauncherBridgeKey.self] = newValue }
+    }
 }
 
 /// The client's main window: servers in the sidebar (saved ones and computers on the tailnet), the selected server's
