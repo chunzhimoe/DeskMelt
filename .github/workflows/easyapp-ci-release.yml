@@ -13,14 +13,6 @@ on:
       - main
   workflow_dispatch:
     inputs:
-      macos_arch:
-        description: macOS target architecture
-        type: choice
-        default: universal
-        options:
-          - universal
-          - arm64
-          - x86_64
       skip_tests:
         description: Skip unit tests during manual dispatch
         type: boolean
@@ -65,35 +57,6 @@ jobs:
         working-directory: Apps/DeskMeltRust
         run: cargo check --workspace --tests --target x86_64-pc-windows-msvc --locked
 
-  build-macos:
-    name: Build macOS Universal Apps (.zip & .dmg)
-    needs: verify-parity-and-rust
-    runs-on: macos-15
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install XcodeGen
-        run: brew install xcodegen
-
-      - name: Build and package macOS apps
-        run: |
-          ARGS=(--arch "${{ inputs.macos_arch || 'universal' }}" --ci-skip-video-tests --output-dir dist/easyapp-macos)
-          if [[ "${{ inputs.skip_tests }}" == "true" ]]; then
-            ARGS+=(--skip-tests)
-          fi
-          scripts/build-easyapp-macos.sh "${ARGS[@]}"
-
-      - name: Upload macOS build artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: easyapp-macos-${{ inputs.macos_arch || 'universal' }}
-          path: |
-            dist/easyapp-macos/*.zip
-            dist/easyapp-macos/*.dmg
-            dist/easyapp-macos/SHA256SUMS.txt
-          if-no-files-found: error
-
   build-windows-x64:
     name: Build Windows x64 Portable & NSIS Installers
     needs: verify-parity-and-rust
@@ -109,11 +72,14 @@ jobs:
       - name: Build Windows x64 executables, portable zips, and NSIS installers
         shell: pwsh
         run: |
-          $argsList = @("-SkipHardwareVideoTests", "-OutputDir", "dist/easyapp-windows")
-          if ("${{ inputs.skip_tests }}" -eq "true") {
-            $argsList += "-SkipTests"
+          $params = @{
+            SkipHardwareVideoTests = $true
+            OutputDir = "dist/easyapp-windows"
           }
-          & .\scripts\build-easyapp-windows.ps1 @argsList
+          if ("${{ inputs.skip_tests }}" -eq "true") {
+            $params.SkipTests = $true
+          }
+          & .\scripts\build-easyapp-windows.ps1 @params
 
       - name: Upload Windows x64 build artifacts
         uses: actions/upload-artifact@v7
@@ -130,19 +96,12 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs:
       - verify-parity-and-rust
-      - build-macos
       - build-windows-x64
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
-
-      - name: Download macOS artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: easyapp-macos-${{ inputs.macos_arch || 'universal' }}
-          path: release-assets/macos
 
       - name: Download Windows x64 artifacts
         uses: actions/download-artifact@v8
@@ -156,7 +115,6 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           mkdir -p release-assets/all
-          cp release-assets/macos/*.zip release-assets/macos/*.dmg release-assets/all/
           cp release-assets/windows/*.zip release-assets/windows/*.exe release-assets/all/
           (cd release-assets/all && sha256sum * > SHA256SUMS.txt)
           if gh release view "$TAG" >/dev/null 2>&1; then
