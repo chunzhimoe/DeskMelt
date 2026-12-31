@@ -1,0 +1,50 @@
+# EasyApp 开发进度追踪（DEVELOPMENT_PROGRESS）
+
+> **当前分支**：`feat/easyapp`（基于上游 `59d5f2d3c381cebaba8fe1baf91ccaa173a2df4e` / `v0.9.3`）  
+> **最后更新**：2026-12-31
+
+---
+
+## 阶段总览
+
+| 阶段 | 名称 | 状态 | 关键交付与验证 |
+|---|---|---|---|
+| **Phase 0** | 仓库初始化、深度架构审计与可行性实证 | **PASS** | 全链路源码审计、EasyTier v2.x 实证调研、macOS 独立输入探针、基线验证、Phase 0 文档归档 |
+| **Phase 1** | 网络层解耦与 EasyTier 优先适配 | **TODO** | `NetworkPolicy`、`P-easytier-status`、`OverlayProvider`、多源 `PeerDiscovery` & `PairingQR` |
+| **Phase 2** | 设备身份、端到端加密与 RBAC | **TODO** | 加密传输层（Noise/TLS 1.3）、Keychain/CredMan 密钥与指纹、服务端 RBAC |
+| **Phase 3** | 应用目录、白名单与 App Center | **TODO** | macOS/Windows 全量应用发现 + 白名单过滤 + 客户端 App Center |
+| **Phase 4** | 无缝本地启动与代理应用 | **TODO** | macOS `~/Applications/EasyApp` Spotlight 代理 + Windows 开始菜单/桌面 `.lnk` |
+| **Phase 5** | 简体中文（`zh-Hans`）全平台本地化 | **TODO** | Apple `zh-Hans.lproj` + Rust `zh-Hans.json` + 修复 `choose()` `zh-CN` 匹配 |
+| **Phase 6** | 诚实三模式输入隔离 | **TODO** | Mode 3 Read-Only + Mode 1A/1B Background Best-Effort + Mode 2 Local-User Guard |
+| **Phase 7** | 剪贴板、文件传输与音视频性能调优 | **TODO** | EasyTier P2P/Relay 弱网自适应、传输体验优化 |
+| **Phase 8** | CI/CD、跨平台打包与 4 设备联调 | **TODO** | GitHub Actions macOS Xcode + Windows NSIS + 4 设备端到端验收 |
+
+---
+
+## Phase 0 基线验证实录（诚实披露本地工具链边界）
+
+### 运行环境
+- **主机**：Apple Silicon macOS 26.2 (Build 25C56, `arm64`)
+- **Swift**：Apple Swift 6.2.3（`/Library/Developer/CommandLineTools`，**未安装完整 `/Applications/Xcode*.app`**）
+- **Rust**：`1.95-aarch64-apple-darwin`（`cargo 1.95.0`），已安装 `aarch64-apple-darwin`、`x86_64-pc-windows-msvc`、`x86_64-pc-windows-gnu`
+- **EasyTier 本机状态**：`/Applications/easytier-gui.app` (v2.5.0) 以 LaunchDaemon 运行，RPC 端口 `127.0.0.1:15999`，无独立 `easytier-cli` 在 PATH 中。
+
+### 实测命令与结果
+
+| 检查项 | 命令 | 结果 | 说明 |
+|---|---|---|---|
+| 跨语言逻辑一致性 | `python3 scripts/check-logic-parity.py` | **PASS** | `73 entries, 0 errors, 0 warnings` |
+| 多端文案一致性 | `python3 scripts/check-android-strings.py` | **PASS** | `401 shared and the same, 0 different, 0 missing ja`；Windows 客户端 0 差异 |
+| Rust 全工作区单测 | `cargo +1.95-aarch64-apple-darwin test --locked`（目录 `Apps/DeskMeltRust`） | **PASS** | **1,340 passed, 0 failed, 0 ignored**（覆盖全部 9 个 crate；`deskmelt-mcp` 集成测试需本机环回 socket 权限） |
+| Windows 全工作区交叉类型检查 | `cargo +1.95-aarch64-apple-darwin check --workspace --target x86_64-pc-windows-msvc --locked --offline` | **PASS** | 退出码 0（19.49s，离线沙箱内通过），完整检查全部 9 个 crate 及 `cfg(windows)` 源码 |
+| Windows GNU 库交叉检查 | `cargo check -p dm-protocol -p dm-core -p dm-client-core -p dm-win --target x86_64-pc-windows-gnu --locked --offline` | **PASS** | 完整 workspace 需 MinGW `x86_64-w64-mingw32-windres`（在 Ubuntu CI 中执行） |
+| SwiftPM 核心库编译 | `swift build --package-path Packages/DeskMeltKit --target DMClient` | **PASS** | 编译 `DMClient`, `DMTransport`, `DMProtocol`, `DMInput`, `DMFileTransfer`, `DMVideo`, `DMAudio`, `DMAudioObjC`, `DMGamepad`, `DMLocalization`, `DMTheme`, `DMSettingsPictures` |
+| SwiftPM 测试套件与 SwiftUI 宏 | `swift test --package-path Packages/DeskMeltKit` | **BLOCKED (本地环境限制)** | 仅安装 CommandLineTools 缺少完整 Xcode 附带的 `_Testing_Foundation.swiftmodule`（Swift Testing）与 `SwiftUIMacros`（`WelcomeView.swift` `@Entry`），需在完整 Xcode 或 GitHub Actions macOS Runner 中运行 |
+| App 工程 `xcodebuild` | `DeskMeltServer.app` / `DeskMelt.app` | **BLOCKED (本地环境限制)** | 需完整 `/Applications/Xcode.app` 或 GitHub Actions macOS Runner |
+
+---
+
+## 阻塞与风险记录
+1. **本地无完整 Xcode**：本机可独立完成 Swift 核心库（`DMProtocol`/`DMTransport`/`DMClient` 等）编译验证以及全部 Rust 单元测试和 Windows MSVC 交叉类型检查；`DMClientUI` 与 Apple App Bundle/Swift Testing 需在安装 Xcode 或推送到 GitHub Actions macOS Runner 后完成最终运行验证。
+2. **Phase 1 安全边界约束**：DeskMelt 原始协议为明文 TCP，Phase 1 在放开非 Tailscale 地址策略时必须保持“默认最小暴露 + LAN 显式风险提示”，并在 Phase 2 尽快合入端到端加密。
+3. **单会话输入隔离物理边界**：macOS 与 Windows 单桌面会话均不支持真正的双硬件光标并发控制（详见 `docs/INPUT_ISOLATION_FEASIBILITY.md`），Phase 6 必须严格按诚实三模式落地，禁止虚假宣称“任意应用无干扰双人同屏并发操作”。
