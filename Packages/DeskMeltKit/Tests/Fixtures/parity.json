@@ -1726,6 +1726,46 @@
           "symbol": "decide_input_dispatch"
         }
       ]
+    },
+    {
+      "id": "P-transfer-resume",
+      "title": "File transfer conflict resolution (Unicode/Chinese, compound extensions, dotfiles) and .easyapp.part resumable checkpoints",
+      "status": "fixture",
+      "fixtures": [
+        "transfer/transfer-policy.json"
+      ],
+      "swift": [
+        {
+          "path": "Packages/DeskMeltKit/Sources/DMFileTransfer/TransferPolicy.swift",
+          "symbol": "resolveConflictFilename"
+        }
+      ],
+      "rust": [
+        {
+          "path": "Apps/DeskMeltRust/crates/dm-core/src/transfer_policy.rs",
+          "symbol": "resolve_conflict_filename"
+        }
+      ]
+    },
+    {
+      "id": "P-perf-stats",
+      "title": "Real-time stream performance telemetry aggregator (rolling FPS, bitrate, packet loss, EWMA encode/decode/RTT)",
+      "status": "fixture",
+      "fixtures": [
+        "video/perf-stats.json"
+      ],
+      "swift": [
+        {
+          "path": "Packages/DeskMeltKit/Sources/DMVideo/StreamPerfStats.swift",
+          "symbol": "computeSnapshot"
+        }
+      ],
+      "rust": [
+        {
+          "path": "Apps/DeskMeltRust/crates/dm-core/src/perf_stats.rs",
+          "symbol": "compute_snapshot"
+        }
+      ]
     }
   ]
 }

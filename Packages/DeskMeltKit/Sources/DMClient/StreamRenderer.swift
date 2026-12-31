@@ -14,13 +14,20 @@ public struct StreamStats: Sendable, Equatable {
     public var latencyMilliseconds: Double?
     public var pixelWidth: Int
     public var pixelHeight: Int
+    /// Real measured VideoToolbox sample-buffer decode/prepare duration in milliseconds.
+    public var decodeMilliseconds: Double?
+    /// Measured packet/frame sequence gap loss percentage over the sampling window.
+    public var packetLossPercent: Double
 
-    public init(framesPerSecond: Double, megabitsPerSecond: Double, latencyMilliseconds: Double?, pixelWidth: Int, pixelHeight: Int) {
+    public init(framesPerSecond: Double, megabitsPerSecond: Double, latencyMilliseconds: Double?, pixelWidth: Int, pixelHeight: Int,
+                decodeMilliseconds: Double? = nil, packetLossPercent: Double = 0) {
         self.framesPerSecond = framesPerSecond
         self.megabitsPerSecond = megabitsPerSecond
         self.latencyMilliseconds = latencyMilliseconds
         self.pixelWidth = pixelWidth
         self.pixelHeight = pixelHeight
+        self.decodeMilliseconds = decodeMilliseconds
+        self.packetLossPercent = packetLossPercent
     }
 }
 
@@ -47,6 +54,8 @@ final class StreamRenderer: @unchecked Sendable {
     private var statsBytes = 0
     private var latencySum = 0.0
     private var latencyCount = 0
+    private var perfAggregator = PerfStatsAggregator()
+    private var lastFrameSequence: UInt32?
 
     /// A flush is queued on the main queue and has not run yet.
     private let flushPending = OSAllocatedUnfairLock(initialState: false)
@@ -79,6 +88,19 @@ final class StreamRenderer: @unchecked Sendable {
             // What the renderer held is gone: start over from the next key frame.
             ask(recovery.decodingFailed(now: now))
         }
+        let nowMs = now / 1_000_000
+        if let previousSeq = lastFrameSequence {
+            let delta = packet.frameSequence &- previousSeq
+            if delta > 1 && delta < 1000 {
+                perfAggregator.recordPacketOutcome(timestampMs: nowMs, received: 1, lost: UInt64(delta - 1))
+            } else {
+                perfAggregator.recordPacketOutcome(timestampMs: nowMs, received: 1, lost: 0)
+            }
+        } else {
+            perfAggregator.recordPacketOutcome(timestampMs: nowMs, received: 1, lost: 0)
+        }
+        lastFrameSequence = packet.frameSequence
+
         let decision = recovery.packet(frameSequence: packet.frameSequence, isKeyFrame: packet.isKeyFrame, now: now)
         if decision.resetsDecoder {
             Self.logger.notice("stream=\(self.streamID) sequence gap before \(packet.frameSequence)")
@@ -87,8 +109,11 @@ final class StreamRenderer: @unchecked Sendable {
         ask(decision.requestsKeyFrame)
         // A delta frame before a key frame was decoded would reference a frame that never arrived.
         guard decision.decodes else { return }
+        let decodeStart = HostClock.now()
         do {
             let sampleBuffer = try decoder.sampleBuffer(for: packet)
+            let decodeMs = Double(HostClock.now() &- decodeStart) / 1_000_000.0
+            perfAggregator.recordFrame(timestampMs: nowMs, bytes: UInt64(packet.data.count), decodeMs: decodeMs)
             show { $0.enqueue(sampleBuffer) }
             if packet.isKeyFrame { recovery.decodedKeyFrame() }
         } catch {
@@ -124,12 +149,18 @@ final class StreamRenderer: @unchecked Sendable {
 
     private func publish(now: UInt64) {
         let seconds = Double(now - statsStart) / 1_000_000_000
+        let nowMs = now / 1_000_000
+        let windowMs = max(1, (now - statsStart) / 1_000_000)
+        let snapshot = perfAggregator.computeSnapshot(nowMs: nowMs, windowMs: windowMs)
+        perfAggregator.prune(olderThanMs: nowMs > 5000 ? nowMs - 5000 : 0)
         let dimensions = decoder.dimensions
         publishStats(StreamStats(
             framesPerSecond: Double(statsFrames) / seconds,
             megabitsPerSecond: Double(statsBytes * 8) / seconds / 1_000_000,
             latencyMilliseconds: latencyCount > 0 ? latencySum / Double(latencyCount) : nil,
-            pixelWidth: Int(dimensions?.width ?? 0), pixelHeight: Int(dimensions?.height ?? 0)))
+            pixelWidth: Int(dimensions?.width ?? 0), pixelHeight: Int(dimensions?.height ?? 0),
+            decodeMilliseconds: snapshot.decodeMs,
+            packetLossPercent: snapshot.packetLossPercent))
         statsStart = now
         statsFrames = 0
         statsBytes = 0

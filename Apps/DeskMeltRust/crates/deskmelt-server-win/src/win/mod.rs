@@ -6,6 +6,7 @@ pub use dm_win::input;
 pub mod app;
 pub mod apps;
 pub mod background_input;
+pub mod capabilities;
 pub mod caret;
 pub mod catalog;
 pub mod clipboard;

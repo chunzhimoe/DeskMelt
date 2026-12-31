@@ -4,6 +4,7 @@
 pub mod app_catalog;
 pub mod app_icon;
 pub mod audio;
+pub mod capabilities;
 #[cfg(any(windows, test))]
 mod close_button;
 pub use dm_core::elements;

@@ -32,6 +32,7 @@ pub struct SettingsForm {
     pub require_encryption: bool,
     pub allow_legacy_plaintext_on_tailscale: bool,
     pub yield_to_local_input: bool,
+    pub clipboard_sharing_enabled: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +66,7 @@ impl From<&Settings> for SettingsForm {
             require_encryption: settings.require_encryption,
             allow_legacy_plaintext_on_tailscale: settings.allow_legacy_plaintext_on_tailscale,
             yield_to_local_input: settings.yield_to_local_input,
+            clipboard_sharing_enabled: settings.clipboard_sharing_enabled,
         }
     }
 }
@@ -126,6 +128,7 @@ impl SettingsForm {
         result.require_encryption = self.require_encryption;
         result.allow_legacy_plaintext_on_tailscale = self.allow_legacy_plaintext_on_tailscale;
         result.yield_to_local_input = self.yield_to_local_input;
+        result.clipboard_sharing_enabled = self.clipboard_sharing_enabled;
         Ok(result)
     }
 }

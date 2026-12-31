@@ -117,6 +117,7 @@
   "settings.require_encryption": "Require Encrypted Connections",
   "settings.allow_legacy_plaintext": "Allow Legacy Plaintext on Tailscale",
   "settings.yield_to_local_input": "Yield Remote Input While Local User Is Active",
+  "settings.clipboard_sharing": "Allow Clipboard Sharing",
   "settings.encryption_note": "Encrypts all sessions end-to-end with mutual Ed25519 + X25519 authentication and ChaCha20-Poly1305.",
   "settings.trusted_devices": "Trusted Devices",
   "settings.no_trusted_devices": "No paired devices yet.",

@@ -20,6 +20,7 @@ use dm_client_core::driver::Handle;
 use dm_client_core::overlay::StreamStats;
 use dm_client_core::video_geometry::{PixelRect, VideoGeometry};
 use dm_core::annexb::to_annex_b;
+use dm_core::perf_stats::PerfStatsAggregator;
 use dm_protocol::{ControlMessage, VideoCodec, VideoPacket};
 use windows::Win32::Foundation::{E_FAIL, RECT};
 use windows::Win32::Graphics::Direct3D11::{
@@ -218,6 +219,8 @@ struct Worker {
     expected_sequence: Option<u32>,
     last_key_frame_request: Option<Instant>,
     stats: StatsMeter,
+    perf: PerfStatsAggregator,
+    perf_started: Instant,
     logged_first_picture: bool,
 }
 
@@ -242,6 +245,8 @@ impl Worker {
             expected_sequence: None,
             last_key_frame_request: None,
             stats: StatsMeter::default(),
+            perf: PerfStatsAggregator::new("h264", false),
+            perf_started: Instant::now(),
             logged_first_picture: false,
         }
     }
@@ -284,15 +289,19 @@ impl Worker {
 
     fn packet(&mut self, packet: VideoPacket) {
         let arrived = clock::now();
+        let now_ms = self.perf_started.elapsed().as_millis() as u64;
+        let mut lost_packets = 0u64;
         if let Some(expected) = self.expected_sequence
             && packet.frame_sequence != expected
             && !packet.is_key_frame
         {
+            lost_packets = u64::from(packet.frame_sequence.wrapping_sub(expected));
             // A frame is missing; later delta frames would reference it.
             dm_win::log!("stream {} sequence gap: expected {expected}, got {}", self.stream_id, packet.frame_sequence);
             self.reset();
             self.request_key_frame("a gap in the frames");
         }
+        self.perf.record_packets(now_ms, 1, lost_packets);
         self.expected_sequence = Some(packet.frame_sequence.wrapping_add(1));
         self.acknowledge(&packet);
         if !self.seen_key && !packet.is_key_frame {
@@ -307,6 +316,12 @@ impl Worker {
             match Mft::new(packet.codec, &self.gpu, self.size) {
                 Ok(mft) => {
                     dm_win::log!("stream {}: decoder {}", self.stream_id, mft.name);
+                    let codec_name = match packet.codec {
+                        VideoCodec::Hevc => "hevc",
+                        VideoCodec::H264 => "h264",
+                    };
+                    let hw = !mft.name.to_ascii_lowercase().contains("software");
+                    self.perf.set_codec(codec_name, hw);
                     self.mft = Some(mft);
                     self.codec = Some(packet.codec);
                 }
@@ -323,14 +338,31 @@ impl Worker {
         if packet.is_key_frame {
             self.seen_key = true;
         }
+        let decode_start = Instant::now();
         if let Err(error) = self.decode(&stream, packet.capture_time) {
             dm_win::log!("stream {} cannot decode: {error}", self.stream_id);
             self.reset();
             self.request_key_frame("a decoding error");
             return;
         }
+        let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
+        let frame_now_ms = self.perf_started.elapsed().as_millis() as u64;
+        self.perf.record_frame(frame_now_ms, packet.data.len() as u64);
+        self.perf.record_decode(decode_ms);
         self.stats.set_clock_offset(self.clock.get());
         if let Some((stream_id, stats)) = self.stats.record(self.stream_id, packet.data.len(), packet.capture_time, arrived, Instant::now()) {
+            let snap = self.perf.compute_snapshot(frame_now_ms, 1000);
+            if snap.fps > 0.0 {
+                dm_win::log!(
+                    "stream {stream_id} perf: codec={} hw={} {:.1} fps {:.0} kbps decode={:.1} ms loss={:.1}%",
+                    snap.codec,
+                    snap.hardware_accelerated,
+                    snap.fps,
+                    snap.bitrate_kbps,
+                    snap.decode_ms.unwrap_or(0.0),
+                    snap.packet_loss_percent,
+                );
+            }
             self.publish_stats(stream_id, stats);
         }
     }

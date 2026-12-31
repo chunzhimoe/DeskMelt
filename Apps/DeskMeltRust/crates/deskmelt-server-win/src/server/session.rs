@@ -289,7 +289,8 @@ fn receive(
                 stream.stop();
             }
             if let ControlMessage::Clipboard { value } = message {
-                if permissions.permits_action(DeviceAction::Clipboard) {
+                let clipboard_enabled = server.settings.read().unwrap().clipboard_sharing_enabled;
+                if clipboard_enabled && permissions.permits_action(DeviceAction::Clipboard) {
                     crate::win::clipboard::apply(value);
                 }
             } else if let ControlMessage::SetNotificationForwarding { is_enabled } = &message {

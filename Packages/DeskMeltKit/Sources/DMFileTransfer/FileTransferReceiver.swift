@@ -19,6 +19,18 @@ public final class FileTransferReceiver {
     public private(set) var receivedBytes: UInt64 = 0
     public var isComplete: Bool { receivedBytes == offer.totalBytes }
 
+    /// Checkpoint describing the file currently being written to its `.easyapp.part` atomic staging file.
+    public var currentCheckpoint: TransferCheckpoint? {
+        guard fileCursor < fileItems.count else { return nil }
+        let item = offer.items[fileItems[fileCursor]]
+        return TransferCheckpoint(
+            transferId: offer.transferID,
+            relativePath: item.relativePath,
+            totalBytes: item.size,
+            receivedBytes: offsetInFile
+        )
+    }
+
     private let components: [[String]]
     private let fileManager: FileManager
     private let quarantine: Bool
@@ -46,7 +58,8 @@ public final class FileTransferReceiver {
                 try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
             case .file:
                 try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                guard fileManager.createFile(atPath: url.path, contents: nil) else {
+                let targetURL = item.size > 0 ? Self.partURL(for: url) : url
+                guard fileManager.createFile(atPath: targetURL.path, contents: nil) else {
                     throw Failure.writeFailed(item.relativePath)
                 }
                 if item.size == 0 { applyAttributes(of: index, at: url) }
@@ -81,9 +94,10 @@ public final class FileTransferReceiver {
         let count = UInt64(packet.data.count)
         guard Int(packet.itemIndex) == index, packet.offset == offsetInFile,
               offsetInFile + count <= item.size else { throw Failure.unexpectedPacket }
-        let url = Self.url(directory, components[index])
+        let finalURL = Self.url(directory, components[index])
+        let stagingURL = Self.partURL(for: finalURL)
         do {
-            if handle == nil { handle = try FileHandle(forWritingTo: url) }
+            if handle == nil { handle = try FileHandle(forWritingTo: stagingURL) }
             try handle?.write(contentsOf: packet.data)
         } catch {
             throw Failure.writeFailed(item.relativePath)
@@ -93,9 +107,17 @@ public final class FileTransferReceiver {
         if offsetInFile == item.size {
             try? handle?.close()
             handle = nil
+            do {
+                if fileManager.fileExists(atPath: finalURL.path) {
+                    try fileManager.removeItem(at: finalURL)
+                }
+                try fileManager.moveItem(at: stagingURL, to: finalURL)
+            } catch {
+                throw Failure.writeFailed(item.relativePath)
+            }
             offsetInFile = 0
             fileCursor += 1
-            applyAttributes(of: index, at: url)
+            applyAttributes(of: index, at: finalURL)
         }
         if isComplete || receivedBytes - lastAcknowledged >= Self.acknowledgementInterval {
             lastAcknowledged = receivedBytes
@@ -140,6 +162,11 @@ public final class FileTransferReceiver {
 
     private static func url(_ directory: URL, _ parts: [String]) -> URL {
         parts.reduce(directory) { $0.appending(path: $1, directoryHint: .inferFromPath) }
+    }
+
+    private static func partURL(for finalURL: URL) -> URL {
+        finalURL.deletingLastPathComponent()
+            .appending(path: TransferCheckpoint.partFilename(for: finalURL.lastPathComponent))
     }
 
     /// `com.apple.quarantine`, the flag browsers and AirDrop set; without it the files would not be checked.

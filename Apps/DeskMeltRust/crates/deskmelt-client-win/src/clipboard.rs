@@ -5,24 +5,25 @@
 //! are `dm_win::clipboard`, shared with the server.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 
 use dm_client_core::driver::Handle;
+use dm_core::clipboard::ClipboardIsolationGuard;
 use dm_protocol::{ClipboardContent, ControlMessage};
 use dm_win::clipboard::{Written, read};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 
 thread_local! {
-    /// The clipboard's sequence number when it was last sent to, or written from, each connection.
-    static LAST: RefCell<HashMap<u32, u32>> = RefCell::new(HashMap::new());
+    /// Tracks per-connection sequence numbers AND remote clipboard origin so content received from Server A is NEVER
+    /// relayed to Server B / Server C in multi-host sessions.
+    static GUARD: RefCell<ClipboardIsolationGuard> = RefCell::new(ClipboardIsolationGuard::default());
 }
 
 fn owner() -> HWND {
     crate::app::events_window()
 }
 
-/// A server's clipboard becomes this computer's.
+/// A server's clipboard becomes this computer's, tagged with its origin connection for cross-device isolation.
 pub fn apply(connection: u32, content: &ClipboardContent) {
     let window = owner();
     dm_win::log!("clipboard: connection {connection} sent {} bytes", content.representations.iter().map(|r| r.data.len()).sum::<usize>());
@@ -41,29 +42,29 @@ pub fn apply(connection: u32, content: &ClipboardContent) {
         }
     }
     let sequence = unsafe { GetClipboardSequenceNumber() };
-    LAST.with(|last| last.borrow_mut().insert(connection, sequence));
+    GUARD.with(|guard| guard.borrow_mut().note_remote_applied(connection, sequence));
 }
 
-/// A remote window came to the front: the server gets the clipboard if it changed.
+/// A remote window came to the front: the server gets the clipboard ONLY if it was locally modified (never relaying
+/// clipboard content originated from another connected remote server).
 pub fn send_if_changed(connection: u32, handle: &Handle, shares: bool) {
     if !shares {
         return;
     }
     let sequence = unsafe { GetClipboardSequenceNumber() };
-    let changed = LAST.with(|last| {
-        let mut last = last.borrow_mut();
-        let changed = last.get(&connection) != Some(&sequence);
-        last.insert(connection, sequence);
-        changed
-    });
-    if changed {
-        match read(owner()) {
+    let decision = GUARD.with(|guard| guard.borrow_mut().check_outbound(connection, sequence));
+    match decision {
+        dm_core::clipboard::OutboundClipboard::Send => match read(owner()) {
             Some(content) => {
                 dm_win::log!("clipboard: sent {} bytes to connection {connection}", content.representations.iter().map(|r| r.data.len()).sum::<usize>());
                 handle.send_control(ControlMessage::Clipboard { value: content });
             }
             None => dm_win::log!("clipboard: nothing to send to connection {connection} (empty, excluded or busy)"),
+        },
+        dm_core::clipboard::OutboundClipboard::SuppressedCrossDevice { origin_connection } => {
+            dm_win::log!("clipboard: isolated cross-device relay from connection {origin_connection} to {connection}");
         }
+        dm_core::clipboard::OutboundClipboard::Unchanged => {}
     }
 }
 

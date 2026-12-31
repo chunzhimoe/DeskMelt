@@ -1,0 +1,104 @@
+{
+  "about": "Shared parity fixture for P-perf-stats: rolling-window FPS, bitrateKbps, packetLossPercent, and EWMA encode/decode/RTT telemetry aggregation.",
+  "scenarios": [
+    {
+      "name": "steady 60fps stream with ewma encode, decode, rtt and 5 percent packet loss",
+      "codec": "hevc",
+      "hardwareAccelerated": true,
+      "idleThrottled": false,
+      "ewmaAlpha": 0.25,
+      "cpuUsagePercent": 12.5,
+      "gpuUsagePercent": null,
+      "rttsMs": [10.0, 14.0, 15.0],
+      "frames": [
+        { "timestampMs": 500, "bytes": 50000, "encodeMs": 8.0, "decodeMs": 4.0 },
+        { "timestampMs": 1000, "bytes": 10000, "encodeMs": 4.0, "decodeMs": 4.0 },
+        { "timestampMs": 1250, "bytes": 10000, "encodeMs": 3.0, "decodeMs": 4.0 },
+        { "timestampMs": 1500, "bytes": 10000, "encodeMs": 7.0, "decodeMs": 4.0 },
+        { "timestampMs": 1750, "bytes": 10000, "encodeMs": null, "decodeMs": null }
+      ],
+      "packets": [
+        { "timestampMs": 400, "received": 10, "lost": 10 },
+        { "timestampMs": 1100, "received": 95, "lost": 5 }
+      ],
+      "nowMs": 2000,
+      "windowMs": 1000,
+      "expected": {
+        "rttMs": 12.0,
+        "encodeMs": 6.25,
+        "decodeMs": 4.0,
+        "fps": 4.0,
+        "bitrateKbps": 320.0,
+        "packetLossPercent": 5.0,
+        "cpuUsagePercent": 12.5,
+        "gpuUsagePercent": null,
+        "codec": "hevc",
+        "hardwareAccelerated": true,
+        "idleThrottled": false
+      }
+    },
+    {
+      "name": "idle throttled window has zero fps, zero bitrate, and preserves nil optional metrics",
+      "codec": "h264",
+      "hardwareAccelerated": false,
+      "idleThrottled": true,
+      "ewmaAlpha": 0.25,
+      "cpuUsagePercent": null,
+      "gpuUsagePercent": null,
+      "rttsMs": [],
+      "frames": [
+        { "timestampMs": 100, "bytes": 20000, "encodeMs": 12.0, "decodeMs": null }
+      ],
+      "packets": [],
+      "nowMs": 5000,
+      "windowMs": 1000,
+      "expected": {
+        "rttMs": null,
+        "encodeMs": 12.0,
+        "decodeMs": null,
+        "fps": 0.0,
+        "bitrateKbps": 0.0,
+        "packetLossPercent": 0.0,
+        "cpuUsagePercent": null,
+        "gpuUsagePercent": null,
+        "codec": "h264",
+        "hardwareAccelerated": false,
+        "idleThrottled": true
+      }
+    },
+    {
+      "name": "half-second window scales fps and bitrate correctly",
+      "codec": "hevc",
+      "hardwareAccelerated": true,
+      "idleThrottled": false,
+      "ewmaAlpha": 0.5,
+      "cpuUsagePercent": 8.0,
+      "gpuUsagePercent": 15.0,
+      "rttsMs": [20.0, 10.0],
+      "frames": [
+        { "timestampMs": 1500, "bytes": 12500, "encodeMs": 2.0, "decodeMs": 1.0 },
+        { "timestampMs": 1750, "bytes": 12500, "encodeMs": 4.0, "decodeMs": 3.0 },
+        { "timestampMs": 2000, "bytes": 12500, "encodeMs": 5.0, "decodeMs": 2.0 }
+      ],
+      "packets": [
+        { "timestampMs": 1600, "received": 18, "lost": 2 },
+        { "timestampMs": 1900, "received": 20, "lost": 0 }
+      ],
+      "nowMs": 2000,
+      "windowMs": 500,
+      "expected": {
+        "rttMs": 15.0,
+        "encodeMs": 4.0,
+        "decodeMs": 2.0,
+        "fps": 6.0,
+        "bitrateKbps": 600.0,
+        "packetLossPercent": 5.0,
+        "cpuUsagePercent": 8.0,
+        "gpuUsagePercent": 15.0,
+        "codec": "hevc",
+        "hardwareAccelerated": true,
+        "idleThrottled": false
+      }
+    }
+  ]
+}

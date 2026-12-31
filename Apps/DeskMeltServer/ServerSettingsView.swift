@@ -1,4 +1,5 @@
 import AppKit
+import DMFileTransfer
 import DMLocalization
 import DMProtocol
 import DMSettingsPictures
@@ -162,7 +163,18 @@ private struct SecurityTab: View {
                 Text(L10n.text("Normally only devices of this Mac's own Tailscale user can connect, even with the pairing code."))
             }
             Section {
+                Toggle(L10n.text("Allow Clipboard Sharing"), isOn: $settings.clipboardSharingEnabled)
+            } footer: {
+                Text(L10n.text("Shares clipboard contents with permitted devices. Remote clipboards are isolated per host so connected servers never cross-contaminate each other."))
+            }
+            Section {
                 Toggle(L10n.text("Allow File Transfer"), isOn: $settings.allowsFileTransfer)
+                Picker(L10n.text("File Conflict Policy"), selection: $settings.fileConflictPolicy) {
+                    Text(L10n.text("Keep Both (Rename)")).tag(FileConflictPolicy.rename)
+                    Text(L10n.text("Overwrite")).tag(FileConflictPolicy.overwrite)
+                    Text(L10n.text("Skip")).tag(FileConflictPolicy.skip)
+                }
+                .disabled(!settings.allowsFileTransfer)
                 LabeledContent(L10n.text("Save Folder")) {
                     HStack {
                         Text(saveFolderName(settings.fileSaveFolder))
@@ -595,6 +607,7 @@ private struct PermissionsTab: View {
 private struct AboutTab: View {
     @State private var hevcEncode: VideoEncodeSupport?
     @State private var h264Encode: VideoEncodeSupport?
+    @State private var capabilities: SystemCapabilities?
     @State private var easyTier: EasyTierProbeStatus?
     @State private var tailscale: TailscaleProbeStatus?
 
@@ -616,10 +629,12 @@ private struct AboutTab: View {
             let snapshot = ServerSettings.current.withLock { $0 }
             async let hevc = Task.detached(priority: .utility) { VideoHardwareCapabilities.encodeSupport(for: .hevc) }.value
             async let h264 = Task.detached(priority: .utility) { VideoHardwareCapabilities.encodeSupport(for: .h264) }.value
+            async let caps = Task.detached(priority: .utility) { SystemCapabilities.detect() }.value
             async let et = EasyTierCLI.probeStatus(cliPath: snapshot.easyTierCliPath, rpcPortal: snapshot.easyTierRpcPortal)
             async let ts = TailscaleCLI.probeStatus()
             hevcEncode = await hevc
             h264Encode = await h264
+            capabilities = await caps
             easyTier = await et
             tailscale = await ts
         }
@@ -638,13 +653,19 @@ private struct AboutTab: View {
     }
 
     private var systemInfoRows: [SystemInfoRow] {
-        [
+        var rows: [SystemInfoRow] = [
             SystemInfoRow(id: "os", label: L10n.text("OS"), value: SystemInfoOS.current(virtualMachineLabel: L10n.text("Virtual Machine"))),
+        ]
+        if let gpu = capabilities?.gpuName {
+            rows.append(SystemInfoRow(id: "gpu", label: L10n.text("GPU"), value: gpu))
+        }
+        rows.append(contentsOf: [
             encodeRow(id: "hevc", label: L10n.text("HEVC Encode"), support: hevcEncode),
             encodeRow(id: "h264", label: L10n.text("H.264 Encode"), support: h264Encode),
             easyTierRow(easyTier),
             tailscaleRow(tailscale),
-        ]
+        ])
+        return rows
     }
 
     private func easyTierRow(_ status: EasyTierProbeStatus?) -> SystemInfoRow {

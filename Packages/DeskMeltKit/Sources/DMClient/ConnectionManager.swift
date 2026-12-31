@@ -4,11 +4,40 @@ import DMTransport
 import Foundation
 import Observation
 
+/// Tracks clipboard writes originating from remote servers so that multi-host client sessions
+/// never cross-contaminate Server B with clipboard content received from Server A.
+@MainActor
+public final class ClipboardIsolationState {
+    public private(set) var lastRemoteWrittenChangeCount: Int?
+    public private(set) var lastRemoteSourceHostKey: String?
+
+    public init() {}
+
+    /// Records a local pasteboard write performed on behalf of `hostKey`.
+    public func recordRemoteWrite(changeCount: Int, fromHostKey hostKey: String) {
+        lastRemoteWrittenChangeCount = changeCount
+        lastRemoteSourceHostKey = hostKey
+    }
+
+    /// Returns `true` when `changeCount` still matches a clipboard written by a remote host
+    /// (meaning the local user has not copied fresh content on this client), suppressing outbound
+    /// forwarding to other connected servers.
+    public func shouldSuppressOutbound(changeCount: Int, toHostKey hostKey: String) -> Bool {
+        guard let remoteCount = lastRemoteWrittenChangeCount, remoteCount == changeCount else {
+            return false
+        }
+        // Never bounce back to the source host AND never leak to any other remote host.
+        return lastRemoteSourceHostKey != nil
+    }
+}
+
 /// All servers this client is connected to, with the settings and saved servers they share.
 @MainActor @Observable
 public final class ConnectionManager {
     public private(set) var connections: [HostConnection] = []
     public let settings: ClientSettings
+    /// Shared across all `HostConnection` instances to prevent cross-host clipboard contamination.
+    @ObservationIgnored public let clipboardIsolation = ClipboardIsolationState()
     public let windowListHistory: WindowListHistoryStore
     public let appListHistory: AppListHistoryStore
     public let servers: SavedServerStore
@@ -65,7 +94,8 @@ public final class ConnectionManager {
         let connection = HostConnection(host: host, port: port, pairingCode: pairingCode, platform: platform,
                                         settings: settings, servers: servers, iconCache: iconCache,
                                         displayName: displayName, notes: notes, networkMode: networkMode,
-                                        deviceIdentity: deviceIdentity, requireEncryption: requireEncryption)
+                                        deviceIdentity: deviceIdentity, requireEncryption: requireEncryption,
+                                        clipboardIsolation: clipboardIsolation)
         connections.append(connection)
         connection.connect()
         return connection
@@ -186,6 +216,16 @@ public final class ConnectionManager {
     public func setShowsRemoteNotifications(_ isShown: Bool) {
         settings.showsRemoteNotifications = isShown
         connections.forEach { $0.applyNotificationForwarding() }
+    }
+
+    /// Independent global toggle for client-side clipboard sharing across all connections.
+    public func setClipboardSharingEnabled(_ isEnabled: Bool) {
+        settings.sharesClipboard = isEnabled
+    }
+
+    /// Independent global toggle for client-side file transfer across all connections.
+    public func setFileTransferEnabled(_ isEnabled: Bool) {
+        settings.transfersFiles = isEnabled
     }
 
     /// The user clicked the local copy of a notification of the server `hostKey`. The click may have launched the app,

@@ -9,3 +9,4 @@
 | 2026-12-31 | Phase 4 | 无缝本地启动器（macOS `.app` / Windows `.lnk`）与静默启动流程 | [2026-12-31_phase4_local_launchers.md](2026-12-31_phase4_local_launchers.md) | `feat/easyapp` |
 | 2026-12-31 | Phase 5 | 简体中文（`zh-Hans`）全平台本地化、NSIS 简体中文与中英输入法修复 | [2026-12-31_phase5_zh_hans_localization.md](2026-12-31_phase5_zh_hans_localization.md) | `feat/easyapp` |
 | 2026-12-31 | Phase 6 | 诚实三模式输入隔离、本机共存守护、macOS 探针与应用兼容性矩阵 | [2026-12-31_phase6_input_isolation.md](2026-12-31_phase6_input_isolation.md) | `feat/easyapp` |
+| 2026-12-31 | Phase 7 | Win10 LTSC 音频回退、多主机剪贴板隔离、文件冲突/续传策略与性能遥测 | [2026-12-31_phase7_transfer_audio_perf.md](2026-12-31_phase7_transfer_audio_perf.md) | `feat/easyapp` |

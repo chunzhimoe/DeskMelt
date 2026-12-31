@@ -20,11 +20,13 @@ enum FileDelivery {
         return caches.appending(path: "DeskMelt/\(config.instanceName ?? "default")/Incoming", directoryHint: .isDirectory)
     }
 
-    /// Moves the staged top-level items into the save folder and says where they went.
+    /// Moves the staged top-level items into the save folder applying the configured `FileConflictPolicy`
+    /// (`rename`, `overwrite`, or `skip`) while preserving Unicode/Chinese filenames.
     static func save(_ urls: [URL]) -> FileTransferOutcome {
         let folder = saveFolder()
+        let policy = ServerSettings.current.withLock { $0.fileConflictPolicy }
         do {
-            _ = try FileStaging.move(urls, into: folder)
+            _ = try FileStaging.move(urls, into: folder, policy: policy)
             return .saved(folderName: FileManager.default.displayName(atPath: folder.path))
         } catch {
             return .failed(reason: (error as NSError).localizedDescription)

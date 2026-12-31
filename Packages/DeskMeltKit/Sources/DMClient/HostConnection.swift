@@ -4,6 +4,7 @@ import DMInput
 import DMLocalization
 import DMProtocol
 import DMTransport
+import DMVideo
 import Foundation
 import ImageIO
 import Observation
@@ -36,6 +37,14 @@ public final class HostConnection: Identifiable {
     public private(set) var state: State = .connecting
     /// Live ping/pong round-trip latency in milliseconds while connected.
     public private(set) var latencyMs: Double?
+    /// Real-time performance telemetry snapshot per stream (measured decode/encode/RTT/FPS/bitrate/loss).
+    public private(set) var streamPerfSnapshots: [UInt32: StreamPerfSnapshot] = [:]
+    /// Per-connection independent clipboard sharing toggle (combined with `settings.sharesClipboard`).
+    public var clipboardSharingEnabled: Bool = true
+    /// Per-connection independent file transfer toggle (combined with `settings.transfersFiles`).
+    public var fileTransferEnabled: Bool = true
+    @ObservationIgnored private let clipboardIsolation: ClipboardIsolationState?
+    @ObservationIgnored private var perfAggregators: [UInt32: PerfStatsAggregator] = [:]
     public private(set) var serverName: String?
     @ObservationIgnored private var pendingDisplayName: String?
     @ObservationIgnored private var pendingNotes: String?
@@ -305,7 +314,8 @@ public final class HostConnection: Identifiable {
     init(host: String, port: UInt16, pairingCode: String, platform: any ClientPlatform, settings: ClientSettings,
          servers: SavedServerStore, iconCache: AppIconCache? = nil,
          displayName: String? = nil, notes: String? = nil, networkMode: String? = nil,
-         deviceIdentity: DeviceIdentity? = nil, requireEncryption: Bool = false) {
+         deviceIdentity: DeviceIdentity? = nil, requireEncryption: Bool = false,
+         clipboardIsolation: ClipboardIsolationState? = nil) {
         self.host = host
         self.port = port
         self.platform = platform
@@ -313,6 +323,7 @@ public final class HostConnection: Identifiable {
         self.servers = servers
         self.iconCache = iconCache
         self.requireEncryption = requireEncryption
+        self.clipboardIsolation = clipboardIsolation
         self.deviceIdentity = deviceIdentity ?? (requireEncryption ? DeviceIdentity.loadOrCreate(account: "client") : nil)
         let trimmedName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.pendingDisplayName = (trimmedName?.isEmpty == false) ? trimmedName : nil
@@ -568,7 +579,7 @@ public final class HostConnection: Identifiable {
     /// Something the user pasted on purpose makes the server's clipboard: where reading the pasteboard shows a
     /// permission alert (iOS), nothing is sent when a window comes to the front, only this.
     public func sendClipboard(_ content: ClipboardContent) {
-        guard settings.sharesClipboard else { return }
+        guard settings.sharesClipboard && clipboardSharingEnabled else { return }
         lastClipboardChangeCount = platform.clipboard?.changeCount
         send(.clipboard(content))
     }
@@ -581,7 +592,7 @@ public final class HostConnection: Identifiable {
     }
 
     /// Whether files can be dropped on this server's windows: the setting is on and the server takes them.
-    public var acceptsFileDrops: Bool { settings.transfersFiles && supports(.fileDrop) }
+    public var acceptsFileDrops: Bool { settings.transfersFiles && fileTransferEnabled && supports(.fileDrop) }
 
     /// Sends files dropped on the window of `streamID`; the server drops them where `position` is, or saves them.
     public func sendFiles(_ urls: [URL], to streamID: UInt32, at position: NormalizedPoint,
@@ -611,7 +622,7 @@ public final class HostConnection: Identifiable {
     }
 
     /// Whether the server lets the user pull files out of its windows and the setting allows it.
-    public var acceptsFileDragOut: Bool { settings.transfersFiles && supports(.fileDragOut) }
+    public var acceptsFileDragOut: Bool { settings.transfersFiles && fileTransferEnabled && supports(.fileDragOut) }
 
     private var nextDragID: UInt32 = 1
 
@@ -1081,6 +1092,7 @@ public final class HostConnection: Identifiable {
             // A stream that went still shows its idle values in the same change as the server's lines: one overlay, not two.
             let idle = IdleStreamStats.stats(previous: clientStats[stats.streamID], serverSentFrames: stats.sentFrames)
                 .flatMap { keep($0, for: stats.streamID) }
+            updatePerfFromServerStats(stats)
             updateOverlay(stats.streamID) {
                 $0.server = lines.server
                 $0.network = lines.network
@@ -1124,12 +1136,18 @@ public final class HostConnection: Identifiable {
             audioPlayer.stop()
             lastError = reason
         case .clipboard(let content):
-            guard settings.sharesClipboard, let clipboard = platform.clipboard else { return }
-            lastClipboardChangeCount = clipboard.write(content)
+            guard settings.sharesClipboard && clipboardSharingEnabled, let clipboard = platform.clipboard else { return }
+            let writtenCount = clipboard.write(content)
+            lastClipboardChangeCount = writtenCount
+            clipboardIsolation?.recordRemoteWrite(changeCount: writtenCount, fromHostKey: hostKey)
         case .pong(let clientTime, let serverTime):
             clock.add(clientSent: clientTime, serverTime: serverTime, clientReceived: HostClock.now())
             if let roundTripNs = clock.lastRoundTrip {
-                latencyMs = Double(roundTripNs) / 1_000_000.0
+                let rtt = Double(roundTripNs) / 1_000_000.0
+                latencyMs = rtt
+                for streamID in perfAggregators.keys {
+                    perfAggregators[streamID]?.recordRtt(ms: rtt)
+                }
             }
             router.setClockOffset(clock.offset)
             audioPlayer.setClockOffset(clock.offset)
@@ -1409,6 +1427,8 @@ public final class HostConnection: Identifiable {
         encodings.removeAll()
         clientStats.removeAll()
         overlays.removeAll()
+        perfAggregators.removeAll()
+        streamPerfSnapshots.removeAll()
     }
 
     private func forgetStream(_ streamID: UInt32) {
@@ -1416,13 +1436,20 @@ public final class HostConnection: Identifiable {
         encodings.removeValue(forKey: streamID)
         clientStats.removeValue(forKey: streamID)
         overlays.removeValue(forKey: streamID)
+        perfAggregators.removeValue(forKey: streamID)
+        streamPerfSnapshots.removeValue(forKey: streamID)
     }
 
     /// Something copied locally becomes available on the server once one of its windows is in front.
+    /// Never forwards clipboard contents that originally arrived from another remote server.
     private func sendClipboardIfChanged() {
-        guard settings.sharesClipboard, let clipboard = platform.clipboard else { return }
+        guard settings.sharesClipboard && clipboardSharingEnabled, let clipboard = platform.clipboard else { return }
         let changeCount = clipboard.changeCount
         guard changeCount != lastClipboardChangeCount else { return }
+        if clipboardIsolation?.shouldSuppressOutbound(changeCount: changeCount, toHostKey: hostKey) == true {
+            lastClipboardChangeCount = changeCount
+            return
+        }
         lastClipboardChangeCount = changeCount
         if let content = clipboard.read() { send(.clipboard(content)) }
     }
@@ -1671,6 +1698,7 @@ public final class HostConnection: Identifiable {
         guard let encoding = encodings[streamID] else { return nil }
         clientStats[streamID] = stats
         let roundTrip = clock.lastRoundTrip.map { Double($0) / 1_000_000 }
+        updatePerfFromClientStats(stats, encoding: encoding, roundTripMs: roundTrip, for: streamID)
         let line = OverlayContent.clientLine(stats, encoding: encoding, roundTripMilliseconds: roundTrip)
         if UserDefaults.standard.bool(forKey: "DMLogStatistics") {
             // Spike S18: video and round trip against file transfers on the same connection. One line per report;
@@ -1685,6 +1713,62 @@ public final class HostConnection: Identifiable {
             Self.statisticsLogger.notice("host=\(self.hostKey, privacy: .public) stream=\(streamID) fps=\(fps, privacy: .public) mbps=\(mbps, privacy: .public) latency=\(latency, privacy: .public) rtt=\(rtt, privacy: .public) transfers=\(transfers) doneBytes=\(done)")
         }
         return (line, OverlayContent.summaryLine(stats))
+    }
+
+    private func updatePerfFromClientStats(_ stats: StreamStats, encoding: EncodingProfile, roundTripMs: Double?, for streamID: UInt32) {
+        var agg = perfAggregators[streamID] ?? PerfStatsAggregator(
+            codec: encoding.codec.rawValue,
+            hardwareAccelerated: VideoHardwareCapabilities.decodeSupport(for: encoding.codec) == .hardware,
+            idleThrottled: stats.framesPerSecond < 0.5
+        )
+        agg.codec = encoding.codec.rawValue
+        agg.hardwareAccelerated = VideoHardwareCapabilities.decodeSupport(for: encoding.codec) == .hardware
+        agg.idleThrottled = stats.framesPerSecond < 0.5
+        if let roundTripMs { agg.recordRtt(ms: roundTripMs) }
+        let nowMs = HostClock.now() / 1_000_000
+        let approxBytes = UInt64(max(0, stats.megabitsPerSecond * 1_000_000 / 8.0 / max(stats.framesPerSecond, 1.0)))
+        if stats.framesPerSecond > 0 {
+            agg.recordFrame(timestampMs: nowMs, bytes: approxBytes, decodeMs: stats.decodeMilliseconds)
+        }
+        agg.prune(olderThanMs: nowMs > 5000 ? nowMs - 5000 : 0)
+        perfAggregators[streamID] = agg
+        var snapshot = agg.computeSnapshot(nowMs: nowMs, windowMs: 1000)
+        snapshot.fps = stats.framesPerSecond
+        snapshot.bitrateKbps = stats.megabitsPerSecond * 1000.0
+        snapshot.packetLossPercent = stats.packetLossPercent
+        streamPerfSnapshots[streamID] = snapshot
+    }
+
+    private func updatePerfFromServerStats(_ stats: ServerStreamStats) {
+        guard let encoding = encodings[stats.streamID] else { return }
+        var agg = perfAggregators[stats.streamID] ?? PerfStatsAggregator(
+            codec: encoding.codec.rawValue,
+            hardwareAccelerated: VideoHardwareCapabilities.decodeSupport(for: encoding.codec) == .hardware,
+            idleThrottled: stats.sentFrames == 0
+        )
+        let nowMs = HostClock.now() / 1_000_000
+        agg.idleThrottled = stats.sentFrames == 0
+        if stats.sentFrames > 0 {
+            agg.recordFrame(timestampMs: nowMs, bytes: 0, encodeMs: stats.averageEncodeMilliseconds)
+        }
+        if let baseRtt = stats.baseRoundTripMilliseconds {
+            agg.recordRtt(ms: baseRtt)
+        }
+        if stats.sentFrames > 0 || stats.skippedFrames > 0 {
+            agg.recordPacketOutcome(
+                timestampMs: nowMs,
+                received: UInt64(max(stats.sentFrames, 0)),
+                lost: UInt64(max(stats.skippedFrames, 0))
+            )
+        }
+        agg.prune(olderThanMs: nowMs > 5000 ? nowMs - 5000 : 0)
+        perfAggregators[stats.streamID] = agg
+        var snapshot = agg.computeSnapshot(nowMs: nowMs, windowMs: 1000)
+        if let lastClient = clientStats[stats.streamID] {
+            snapshot.fps = lastClient.framesPerSecond
+            snapshot.bitrateKbps = lastClient.megabitsPerSecond * 1000.0
+        }
+        streamPerfSnapshots[stats.streamID] = snapshot
     }
 
     private func updateOverlay(_ streamID: UInt32, _ change: (inout OverlayContent) -> Void) {

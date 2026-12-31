@@ -21,7 +21,10 @@ final class ServerClipboard {
             MainActor.assumeIsolated {
                 guard let self, PasteboardBridge.changeCount != self.lastSeenChangeCount else { return }
                 self.lastSeenChangeCount = PasteboardBridge.changeCount
-                guard hasClients(), let content = PasteboardBridge.read(), content != self.lastContent else { return }
+                guard ServerSettings.current.withLock({ $0.clipboardSharingEnabled }),
+                      hasClients(),
+                      let content = PasteboardBridge.read(),
+                      content != self.lastContent else { return }
                 self.lastContent = content
                 send(content)
             }

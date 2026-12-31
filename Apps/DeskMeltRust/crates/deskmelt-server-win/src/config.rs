@@ -10,6 +10,7 @@ use crate::encoding::{Capabilities, CodecChoice};
 use dm_core::app_sharing_policy::AppSharingPolicy;
 use dm_core::keymap::CommandKeyMapping;
 use dm_core::network_policy::{Cidr, NetworkAccessMode, NetworkPolicy};
+use dm_core::transfer_policy::FileConflictPolicy;
 use dm_protocol::{DEFAULT_SERVER_PORT, EncodingProfile, Scale};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -147,6 +148,10 @@ pub struct Settings {
     pub language: Option<String>,
     /// Pause remote Compatible-mode global input while the local physical user is actively typing or moving the mouse.
     pub yield_to_local_input: bool,
+    /// Global master toggle for server clipboard sharing (enforced alongside per-device `DevicePermissions`).
+    pub clipboard_sharing_enabled: bool,
+    /// Destination conflict strategy for saved incoming files (`rename`, `overwrite`, `skip`).
+    pub file_conflict_policy: FileConflictPolicy,
 }
 
 impl Default for Settings {
@@ -177,6 +182,8 @@ impl Default for Settings {
             custom_shared_apps: Vec::new(),
             language: None,
             yield_to_local_input: true,
+            clipboard_sharing_enabled: true,
+            file_conflict_policy: FileConflictPolicy::Rename,
         }
     }
 }

@@ -827,5 +827,11 @@
 "Screen unlock requires Compatible input mode." = "画面のロック解除には互換入力モードが必要です。";
 "When enabled, Compatible mode pauses remote mouse and keyboard injection for 1.5 seconds whenever you move the mouse or type locally on this Mac. Background mode runs Accessibility actions without stealing focus and never silently falls back to global input." = "オンにすると、このMacでローカルのマウスやキーボードを操作した際、互換モードのリモート入力を1.5秒間一時停止します。バックグラウンドモードはフォーカスを奪わずにアクセシビリティ操作を実行し、グローバル入力へ暗黙にフォールバックしません。";
 "Yield Compatible Input to Local User" = "ローカル操作時に互換入力を譲る";
+"Allow Clipboard Sharing" = "クリップボード共有を許可";
+"File Conflict Policy" = "ファイル名の重複時";
+"GPU" = "GPU";
+"Keep Both (Rename)" = "両方残す（名前を変更）";
+"Overwrite" = "上書き";
+"Shares clipboard contents with permitted devices. Remote clipboards are isolated per host so connected servers never cross-contaminate each other." = "許可されたデバイスとクリップボードを共有します。リモートクリップボードはホストごとに分離され、複数のサーバー間で混ざることはありません。";
 "%lld devices" = "%lld台のデバイス";
 "easytier-cli failed: %@" = "easytier-cliが失敗しました: %@";

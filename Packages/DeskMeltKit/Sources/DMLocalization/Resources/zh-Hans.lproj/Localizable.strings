@@ -792,5 +792,11 @@
 "Screen unlock requires Compatible input mode." = "解锁屏幕需要将该设备切换为兼容操作模式。";
 "When enabled, Compatible mode pauses remote mouse and keyboard injection for 1.5 seconds whenever you move the mouse or type locally on this Mac. Background mode runs Accessibility actions without stealing focus and never silently falls back to global input." = "开启后，当本机用户移动鼠标或敲击键盘时，兼容操作模式会自动暂停远程输入 1.5 秒以避免抢夺光标。独立操作模式仅执行不抢焦点的辅助功能及定向后台输入，绝不静默降级为全局输入。";
 "Yield Compatible Input to Local User" = "本地操作时自动避让兼容控制";
+"Allow Clipboard Sharing" = "允许剪贴板共享";
+"File Conflict Policy" = "同名文件冲突策略";
+"GPU" = "GPU";
+"Keep Both (Rename)" = "保留两者（自动重命名）";
+"Overwrite" = "覆盖已有文件";
+"Shares clipboard contents with permitted devices. Remote clipboards are isolated per host so connected servers never cross-contaminate each other." = "与已授权设备共享剪贴板内容。不同主机的远程剪贴板相互隔离，多台主机同时连接时不会交叉污染。";
 "%lld devices" = "%lld 台设备";
 "easytier-cli failed: %@" = "easytier-cli 执行失败：%@";

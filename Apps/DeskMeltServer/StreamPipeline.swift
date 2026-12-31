@@ -100,6 +100,8 @@ final class StreamPipeline: @unchecked Sendable {
     private var lastResize = Date.distantPast
     private var statsTimer: DispatchSourceTimer?
     private var stats = Counters()
+    private var perfAggregator: PerfStatsAggregator
+    private let latestPerf = Mutex<StreamPerfSnapshot?>(nil)
     private var scaleController: CaptureScaleController
     /// The server-side cap: the server display's scale, lowered to 1 on Intel Macs (`EncodingProfile.scale`).
     private let serverScaleLimit: Double
@@ -125,6 +127,9 @@ final class StreamPipeline: @unchecked Sendable {
         var lastDirtyUnion: CGRect?
         var lastDirtyCount = 0
     }
+
+    /// The latest real-time telemetry snapshot computed for this stream. Safe from any thread.
+    var perfSnapshot: StreamPerfSnapshot? { latestPerf.withLock { $0 } }
 
     /// The window the stream shows now; it changes when a native tab is switched. Safe from any thread.
     var window: WindowInfo { currentWindow.withLock { $0 } }
@@ -177,6 +182,11 @@ final class StreamPipeline: @unchecked Sendable {
             height: capture.pixelSize.height, frameRate: encoding.maxFrameRate))
         self.encoding.lowLatency = encoder.configuration.lowLatency
         Self.logEncoderChoice(encoder, streamID: streamID)
+        perfAggregator = PerfStatsAggregator(
+            codec: encoding.codec.rawValue,
+            hardwareAccelerated: !encoder.configuration.isSoftware,
+            idleThrottled: false
+        )
         bitrate = BitrateController(maximumBitRate: encoder.configuration.bitRate)
         self.capture = capture
         self.encoder = encoder
@@ -605,6 +615,8 @@ final class StreamPipeline: @unchecked Sendable {
         acks.expire(at: ProcessInfo.processInfo.systemUptime)
         guard framesEncoding < Self.maxFramesEncoding, acks.unacknowledged < acks.limit(frameRate: encoding.maxFrameRate) else {
             stats.skipped += 1
+            let nowMs = HostClock.now() / 1_000_000
+            perfAggregator.recordPacketOutcome(timestampMs: nowMs, received: 0, lost: 1)
             return false
         }
         let forceKeyFrame = needsKeyFrame
@@ -658,6 +670,18 @@ final class StreamPipeline: @unchecked Sendable {
             encoder?.setBitRate(bitrate.bitRate)
         }
         let size = capture?.pixelSize ?? (width: 0, height: 0)
+        let nowMs = HostClock.now() / 1_000_000
+        if let baseRtt = acks.baseRoundTrip {
+            perfAggregator.recordRtt(ms: baseRtt * 1000.0)
+        }
+        perfAggregator.codec = encoding.codec.rawValue
+        perfAggregator.hardwareAccelerated = !(encoder?.configuration.isSoftware ?? true)
+        perfAggregator.idleThrottled = effectiveActivity != .active || current.sent == 0
+        perfAggregator.cpuUsagePercent = ProcessCPUMonitor.shared.samplePercent()
+        // macOS GPU utilization has no public sandbox-safe API; report nil rather than fabricating a number.
+        perfAggregator.gpuUsagePercent = nil
+        perfAggregator.prune(olderThanMs: nowMs > 5000 ? nowMs - 5000 : 0)
+        latestPerf.withLock { $0 = perfAggregator.computeSnapshot(nowMs: nowMs, windowMs: 1000) }
         send(.control(.serverStats(ServerStreamStats(
             streamID: streamID, interval: Date().timeIntervalSince(current.start), capturedFrames: current.captured,
             skippedFrames: current.skipped, sentFrames: current.sent,
@@ -709,6 +733,9 @@ final class StreamPipeline: @unchecked Sendable {
         }
         frameSequence &+= 1
         stats.sent += 1
+        let nowMs = HostClock.now() / 1_000_000
+        perfAggregator.recordFrame(timestampMs: nowMs, bytes: UInt64(frame.data.count), encodeMs: milliseconds)
+        perfAggregator.recordPacketOutcome(timestampMs: nowMs, received: 1, lost: 0)
         // A refinement is no sample of the path's queueing delay (W-23).
         acks.didSend(frameSequence, at: ProcessInfo.processInfo.systemUptime, bytes: frame.data.count, isSample: !isRefinement)
         send(.video(VideoPacket(streamID: streamID, frameSequence: frameSequence, frame: frame))) { _ in }

@@ -1,3 +1,4 @@
+import DMFileTransfer
 import DMProtocol
 import DMTransport
 import Foundation
@@ -35,6 +36,14 @@ final class ServerSettings {
         var customAppPaths: [String] = []
         /// Phase 6 coexistence guard: yield Compatible-mode global input while the local Mac user is active.
         var yieldToLocalInput: Bool = true
+        /// Phase 7 independent global clipboard sharing toggle and file conflict resolution policy.
+        var clipboardSharingEnabled: Bool = true
+        var fileConflictPolicy: FileConflictPolicy = .rename
+        /// Explicit alias for `allowsFileTransfer` alongside `clipboardSharingEnabled`.
+        var fileTransferEnabled: Bool {
+            get { allowsFileTransfer }
+            set { allowsFileTransfer = newValue }
+        }
 
         func networkPolicy(dynamicEasyTierCidrs: [CIDRPrefix] = []) -> NetworkPolicy {
             NetworkPolicy(
@@ -77,6 +86,8 @@ final class ServerSettings {
         static let appSharingPolicy = "appSharingPolicy"
         static let customAppPaths = "customAppPaths"
         static let yieldToLocalInput = "yieldToLocalInput"
+        static let clipboardSharingEnabled = "clipboardSharingEnabled"
+        static let fileConflictPolicy = "fileConflictPolicy"
     }
 
     nonisolated static let current = Mutex(Snapshot(serverName: "", pairingCode: "", allowsOtherTailscaleUsers: false,
@@ -124,6 +135,12 @@ final class ServerSettings {
     var appSharingPolicy: AppSharingPolicy { didSet { saveCodable(appSharingPolicy, Key.appSharingPolicy) } }
     var customAppPaths: [String] { didSet { save(customAppPaths, Key.customAppPaths) } }
     var yieldToLocalInput: Bool { didSet { save(yieldToLocalInput, Key.yieldToLocalInput) } }
+    var clipboardSharingEnabled: Bool { didSet { save(clipboardSharingEnabled, Key.clipboardSharingEnabled) } }
+    var fileConflictPolicy: FileConflictPolicy { didSet { save(fileConflictPolicy.rawValue, Key.fileConflictPolicy) } }
+    var fileTransferEnabled: Bool {
+        get { allowsFileTransfer }
+        set { allowsFileTransfer = newValue }
+    }
     private(set) var pairingCode: String
 
     init(config: ServerInstanceConfig) {
@@ -153,6 +170,9 @@ final class ServerSettings {
             .flatMap { try? JSONDecoder().decode(AppSharingPolicy.self, from: $0) } ?? .defaultDeny
         customAppPaths = defaults.stringArray(forKey: Key.customAppPaths) ?? []
         yieldToLocalInput = defaults.object(forKey: Key.yieldToLocalInput) as? Bool ?? true
+        clipboardSharingEnabled = defaults.object(forKey: Key.clipboardSharingEnabled) as? Bool ?? true
+        fileConflictPolicy = defaults.string(forKey: Key.fileConflictPolicy)
+            .flatMap(FileConflictPolicy.init(rawValue:)) ?? .rename
         pairingCode = KeychainStore.read(service: config.pairingCodeService, account: config.pairingCodeAccount) ?? ""
         if pairingCode.isEmpty { regeneratePairingCode() }
         publish()
@@ -253,7 +273,9 @@ final class ServerSettings {
                                 allowLegacyPlaintextOnTailscale: allowLegacyPlaintextOnTailscale,
                                 appSharingPolicy: appSharingPolicy,
                                 customAppPaths: customAppPaths,
-                                yieldToLocalInput: yieldToLocalInput)
+                                yieldToLocalInput: yieldToLocalInput,
+                                clipboardSharingEnabled: clipboardSharingEnabled,
+                                fileConflictPolicy: fileConflictPolicy)
         Self.current.withLock { $0 = snapshot }
     }
 }

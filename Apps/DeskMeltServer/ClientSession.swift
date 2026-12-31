@@ -180,7 +180,9 @@ final class ClientSession: @unchecked Sendable {
         connection.queue.async { [self] in
             guard isAuthenticated else { return }
             if case .clipboard = message {
-                guard let perms = currentPermissions(), perms.permitsAction(.clipboard) else { return }
+                guard ServerSettings.current.withLock({ $0.clipboardSharingEnabled }),
+                      let perms = currentPermissions(),
+                      perms.permitsAction(.clipboard) else { return }
             }
             send(message)
         }
@@ -205,7 +207,10 @@ final class ClientSession: @unchecked Sendable {
             // client should send these; one that does, even before its hello, is ignored rather than disconnected.
             break
         case .message(.file(let packet)):
-            guard isAuthenticated, let perms = currentPermissions(), perms.permitsAction(.fileTransfer) else { return }
+            guard isAuthenticated,
+                  ServerSettings.current.withLock({ $0.allowsFileTransfer }),
+                  let perms = currentPermissions(),
+                  perms.permitsAction(.fileTransfer) else { return }
             fileEndpointBox.value?.receive(packet)
         case .message(.control(let message)):
             handle(message)
@@ -417,7 +422,8 @@ final class ClientSession: @unchecked Sendable {
                 sentCarets[streamID] = nil
             }
         case .clipboard(let content):
-            guard permissions.permitsAction(.clipboard) else { return }
+            guard ServerSettings.current.withLock({ $0.clipboardSharingEnabled }),
+                  permissions.permitsAction(.clipboard) else { return }
             Task { @MainActor in ServerClipboard.shared.apply(content) }
         case .setStreamPreferences(let streamID, let clientScale, let priority):
             pipelines[streamID]?.setPreferences(clientScale: clientScale, priority: priority)
@@ -526,7 +532,8 @@ final class ClientSession: @unchecked Sendable {
             // Recover a missed lock transition even if the main-run-loop monitor is delayed.
             send(.sessionState(SessionMonitor.current()))
         case .offerFiles, .fileOfferAnswer, .fileAck, .fileTransferEnded, .cancelFileTransfer:
-            guard permissions.permitsAction(.fileTransfer) else { return }
+            guard ServerSettings.current.withLock({ $0.allowsFileTransfer }),
+                  permissions.permitsAction(.fileTransfer) else { return }
             fileEndpointBox.value?.handle(message)
         case .probeDragOut(let streamID, let dragID, let position):
             guard permissions.permitsAction(.fileTransfer) else {

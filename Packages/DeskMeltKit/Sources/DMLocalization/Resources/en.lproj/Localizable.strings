@@ -827,5 +827,11 @@
 "Screen unlock requires Compatible input mode." = "Screen unlock requires Compatible input mode.";
 "When enabled, Compatible mode pauses remote mouse and keyboard injection for 1.5 seconds whenever you move the mouse or type locally on this Mac. Background mode runs Accessibility actions without stealing focus and never silently falls back to global input." = "When enabled, Compatible mode pauses remote mouse and keyboard injection for 1.5 seconds whenever you move the mouse or type locally on this Mac. Background mode runs Accessibility actions without stealing focus and never silently falls back to global input.";
 "Yield Compatible Input to Local User" = "Yield Compatible Input to Local User";
+"Allow Clipboard Sharing" = "Allow Clipboard Sharing";
+"File Conflict Policy" = "File Conflict Policy";
+"GPU" = "GPU";
+"Keep Both (Rename)" = "Keep Both (Rename)";
+"Overwrite" = "Overwrite";
+"Shares clipboard contents with permitted devices. Remote clipboards are isolated per host so connected servers never cross-contaminate each other." = "Shares clipboard contents with permitted devices. Remote clipboards are isolated per host so connected servers never cross-contaminate each other.";
 "%lld devices" = "%lld devices";
 "easytier-cli failed: %@" = "easytier-cli failed: %@";

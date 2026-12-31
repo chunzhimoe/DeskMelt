@@ -21,12 +21,43 @@ public enum FileStaging {
 
     /// Moves `urls` into `folder`, giving each a name that is free there (`name 2`, as Finder does). Returns the new URLs.
     public static func move(_ urls: [URL], into folder: URL, fileManager: FileManager = .default) throws -> [URL] {
+        try move(urls, into: folder, policy: .rename, fileManager: fileManager)
+    }
+
+    /// Moves `urls` into `folder` applying `FileConflictPolicy` (`rename`, `overwrite`, or `skip`)
+    /// via `TransferPolicy.resolveConflictFilename`, preserving Unicode/Chinese filenames and compound extensions.
+    public static func move(
+        _ urls: [URL],
+        into folder: URL,
+        policy: FileConflictPolicy,
+        fileManager: FileManager = .default
+    ) throws -> [URL] {
         try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
-        return try urls.map { url in
-            let destination = freeURL(for: url.lastPathComponent, in: folder, fileManager: fileManager)
+        var existing = Set((try? fileManager.contentsOfDirectory(atPath: folder.path)) ?? [])
+        var moved: [URL] = []
+        for url in urls {
+            let name = url.lastPathComponent
+            guard let resolvedName = TransferPolicy.resolveConflictFilename(
+                filename: name,
+                existing: existing,
+                policy: policy
+            ) else {
+                // `.skip`: remove the staged copy without disturbing the existing destination file.
+                try? fileManager.removeItem(at: url)
+                continue
+            }
+            let destination = folder.appending(path: resolvedName)
+            if policy == .overwrite,
+               fileManager.fileExists(atPath: destination.path)
+                || (try? fileManager.destinationOfSymbolicLink(atPath: destination.path)) != nil
+            {
+                try fileManager.removeItem(at: destination)
+            }
             try fileManager.moveItem(at: url, to: destination)
-            return destination
+            existing.insert(resolvedName)
+            moved.append(destination)
         }
+        return moved
     }
 
     static func freeURL(for name: String, in folder: URL, fileManager: FileManager) -> URL {

@@ -1,14 +1,16 @@
-//! Capturing what one process tree plays, or everything but one process tree (WASAPI process loopback, Windows 10
-//! 2004 and later). `AudioCaptureSession` / `SystemAudioTap` on the Mac.
+//! Capturing what one process tree plays, or everything but one process tree (WASAPI process loopback on Windows 10
+//! 20348+ / Windows 11), with automatic fallback to classic **WASAPI Device Loopback** (`IMMDeviceEnumerator` default
+//! render endpoint) on **Windows 10 Enterprise LTSC 2021 (Build 19044)** and any host where
+//! `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` is unsupported.
 //!
-//! The audio client comes from `ActivateAudioInterfaceAsync`; it delivers 48 kHz stereo float (Windows converts) with
-//! the QPC time of each buffer, which is the server's clock.
+//! Delivers 48 kHz stereo float (Windows converts) with the QPC time of each buffer, which is the server's clock.
 
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{E_FAIL, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
@@ -17,11 +19,12 @@ use windows::Win32::Media::Audio::{
     AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
     AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient,
-    IAudioClient, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
-    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX,
+    IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX,
+    eConsole, eRender,
 };
-use windows::Win32::System::Com::BLOB;
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0};
+use windows::Win32::System::Com::{BLOB, CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
@@ -51,6 +54,12 @@ pub enum Target {
     Process(u32),
     /// Everything except this process and its children: the whole computer without the server.
     AllBut(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoopbackMode {
+    ProcessLoopback,
+    DefaultDeviceFallback,
 }
 
 /// A capture thread; dropping it stops the capture.
@@ -97,7 +106,7 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Completion_Impl {
     }
 }
 
-fn activate(target: Target) -> Result<IAudioClient> {
+fn activate_process_loopback(target: Target) -> Result<IAudioClient> {
     let (process, mode) = match target {
         Target::Process(process) => (process, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE),
         Target::AllBut(process) => (process, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE),
@@ -150,8 +159,16 @@ fn activate(target: Target) -> Result<IAudioClient> {
     client.ok_or_else(|| Error::from(E_FAIL))?.cast()
 }
 
-fn capture(source: u32, target: Target, sink: &Sender<Capture>, running: &AtomicBool) -> Result<()> {
-    let client = activate(target)?;
+/// Classic WASAPI render-device loopback fallback for Windows 10 Enterprise LTSC 2021 (Build 19044) and other hosts
+/// where `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` (Build 20348+) is unavailable.
+fn activate_default_device_loopback() -> Result<IAudioClient> {
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
+    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole)? };
+    unsafe { device.Activate(CLSCTX_ALL, None) }
+}
+
+fn initialize_client(client: &IAudioClient, mode: LoopbackMode) -> Result<Option<HANDLE>> {
     let format = WAVEFORMATEX {
         wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
         nChannels: CHANNELS as u16,
@@ -161,26 +178,68 @@ fn capture(source: u32, target: Target, sink: &Sender<Capture>, running: &Atomic
         wBitsPerSample: 32,
         cbSize: 0,
     };
-    unsafe {
-        client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK
-                | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            200_000, // 20 ms, in 100 ns units
-            0,
-            &format,
-            None,
-        )?
+    let base_flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    match mode {
+        LoopbackMode::ProcessLoopback => {
+            unsafe {
+                client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    base_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    200_000, // 20 ms, in 100 ns units
+                    0,
+                    &format,
+                    None,
+                )?
+            };
+            let event: HANDLE = unsafe { CreateEventW(None, false, false, None)? };
+            unsafe { client.SetEventHandle(event)? };
+            Ok(Some(event))
+        }
+        LoopbackMode::DefaultDeviceFallback => {
+            // Classic WASAPI device loopback on Windows 10 does not support EVENTCALLBACK on render endpoints;
+            // initialize in shared loopback mode with PCM auto-conversion and drain packets at 10 ms cadence.
+            unsafe {
+                client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    base_flags,
+                    200_000,
+                    0,
+                    &format,
+                    None,
+                )?
+            };
+            Ok(None)
+        }
+    }
+}
+
+fn capture(source: u32, target: Target, sink: &Sender<Capture>, running: &AtomicBool) -> Result<()> {
+    let (client, event) = match activate_process_loopback(target).and_then(|client| {
+        let ev = initialize_client(&client, LoopbackMode::ProcessLoopback)?;
+        Ok((client, ev))
+    }) {
+        Ok(pair) => pair,
+        Err(err) => {
+            crate::log!(
+                "WASAPI process loopback unavailable ({err}); falling back to default render device loopback"
+            );
+            let client = activate_default_device_loopback()?;
+            let ev = initialize_client(&client, LoopbackMode::DefaultDeviceFallback)?;
+            (client, ev)
+        }
     };
-    let event: HANDLE = unsafe { CreateEventW(None, false, false, None)? };
-    unsafe { client.SetEventHandle(event)? };
+
     let reader: IAudioCaptureClient = unsafe { client.GetService()? };
     unsafe { client.Start()? };
     while running.load(Ordering::Relaxed) {
-        if unsafe { WaitForSingleObject(event, 100) } != WAIT_OBJECT_0 {
-            continue;
+        if let Some(handle) = event {
+            if unsafe { WaitForSingleObject(handle, 100) } != WAIT_OBJECT_0 {
+                continue;
+            }
+        } else {
+            thread::sleep(Duration::from_millis(10));
         }
         while unsafe { reader.GetNextPacketSize()? } > 0 {
             let mut data = std::ptr::null_mut();
@@ -198,11 +257,21 @@ fn capture(source: u32, target: Target, sink: &Sender<Capture>, running: &Atomic
             // QPC in 100 ns units; without it, now.
             let capture_time = if time > 0 { time * 100 } else { clock::now_ns() };
             if sink.send(Capture::Samples(Chunk { source, capture_time, samples })).is_err() {
+                unsafe {
+                    let _ = client.Stop();
+                    if let Some(handle) = event {
+                        let _ = windows::Win32::Foundation::CloseHandle(handle);
+                    }
+                }
                 return Ok(());
             }
         }
     }
-    unsafe { client.Stop()? };
-    let _ = unsafe { windows::Win32::Foundation::CloseHandle(event) };
+    unsafe {
+        let _ = client.Stop();
+        if let Some(handle) = event {
+            let _ = windows::Win32::Foundation::CloseHandle(handle);
+        }
+    }
     Ok(())
 }

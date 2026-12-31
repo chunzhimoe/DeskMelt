@@ -47,13 +47,35 @@ fn main() {
     // "Done" is clicked, except for named test instances (`--instance`) and `-DMNoWelcome`.
     let opens_setup = config::opens_setup_at_launch(&settings, &arguments);
     let encoding_capabilities = deskmelt_server::win::encoder::capabilities();
+    let sys_caps = deskmelt_server::win::capabilities::probe(&encoding_capabilities);
+    log!(
+        "system capabilities: build={:?}, cores={}, gpu={:?} ({}), h264_hw={}, hevc_hw={}, wgc={}, process_loopback={}, meets_min={}",
+        sys_caps.os_build,
+        sys_caps.cpu_logical_cores,
+        sys_caps.gpu_adapter_name,
+        sys_caps.gpu_vendor.encoder_family(),
+        sys_caps.has_hardware_h264,
+        sys_caps.has_hardware_hevc,
+        sys_caps.supports_wgc,
+        sys_caps.supports_wasapi_process_loopback,
+        sys_caps.meets_minimum_requirements,
+    );
+    for warning in &sys_caps.warnings {
+        log!("capability notice: {warning}");
+    }
     let server = Arc::new(Server::new(arguments, settings_path, settings, encoding_capabilities));
     let wanted = Arc::downgrade(&server);
     let changed = Arc::downgrade(&server);
     deskmelt_server::win::clipboard::start(
-        move || wanted.upgrade().is_some_and(|server| server.has_listeners()),
+        move || {
+            wanted.upgrade().is_some_and(|server| {
+                server.has_listeners() && server.settings.read().unwrap().clipboard_sharing_enabled
+            })
+        },
         move |content| {
-            if let Some(server) = changed.upgrade() {
+            if let Some(server) = changed.upgrade()
+                && server.settings.read().unwrap().clipboard_sharing_enabled
+            {
                 server.broadcast(dm_protocol::ControlMessage::Clipboard { value: content });
             }
         },

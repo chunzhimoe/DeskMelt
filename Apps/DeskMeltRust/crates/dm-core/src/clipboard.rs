@@ -135,6 +135,56 @@ pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     crate::png::encode_rgba(width, height, rgba).ok()
 }
 
+/// Outcome of checking whether the local clipboard should be pushed to `target_connection`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutboundClipboard {
+    /// Local user copied new content; send it to `target_connection`.
+    Send,
+    /// Clipboard sequence has not changed since last synced with `target_connection`.
+    Unchanged,
+    /// Current clipboard originated from another remote server (`origin_connection`); suppress cross-device relay.
+    SuppressedCrossDevice { origin_connection: u32 },
+}
+
+/// Multi-host client clipboard isolation guard: prevents clipboard content received from Server A from ever being
+/// relayed automatically to Server B or Server C when switching focus across remote windows.
+#[derive(Clone, Debug, Default)]
+pub struct ClipboardIsolationGuard {
+    last_per_connection: std::collections::HashMap<u32, u32>,
+    /// `(clipboard_sequence, origin_connection_id)` for the most recent remotely applied clipboard content.
+    remote_origin: Option<(u32, u32)>,
+}
+
+impl ClipboardIsolationGuard {
+    /// Records that `origin_connection` wrote the local clipboard, producing `sequence`.
+    pub fn note_remote_applied(&mut self, origin_connection: u32, sequence: u32) {
+        self.last_per_connection.insert(origin_connection, sequence);
+        self.remote_origin = Some((sequence, origin_connection));
+    }
+
+    /// Evaluates whether the local clipboard at `current_sequence` should be sent to `target_connection`.
+    pub fn check_outbound(&mut self, target_connection: u32, current_sequence: u32) -> OutboundClipboard {
+        if let Some((remote_seq, origin_connection)) = self.remote_origin {
+            if remote_seq == current_sequence {
+                self.last_per_connection.insert(target_connection, current_sequence);
+                if origin_connection != target_connection {
+                    return OutboundClipboard::SuppressedCrossDevice { origin_connection };
+                }
+                return OutboundClipboard::Unchanged;
+            }
+            // Local user copied something new, advancing sequence past the remote-originated stamp.
+            self.remote_origin = None;
+        }
+        let changed = self.last_per_connection.get(&target_connection) != Some(&current_sequence);
+        self.last_per_connection.insert(target_connection, current_sequence);
+        if changed {
+            OutboundClipboard::Send
+        } else {
+            OutboundClipboard::Unchanged
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,5 +276,24 @@ mod tests {
         let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
         reader.next_frame(&mut pixels).unwrap();
         assert_eq!(pixels, [255, 0, 0, 255, 0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn clipboard_isolation_guard_blocks_cross_device_relay_and_allows_local_copies() {
+        let mut guard = ClipboardIsolationGuard::default();
+        // Server 1 pushes clipboard content -> local OS clipboard sequence becomes 10.
+        guard.note_remote_applied(1, 10);
+        // Switching back to Server 1 sees unchanged sequence.
+        assert_eq!(guard.check_outbound(1, 10), OutboundClipboard::Unchanged);
+        // Focusing Server 2 MUST NOT relay Server 1's clipboard!
+        assert_eq!(
+            guard.check_outbound(2, 10),
+            OutboundClipboard::SuppressedCrossDevice { origin_connection: 1 }
+        );
+        // Local user copies text -> OS clipboard sequence advances to 11 -> allowed to send to Server 2.
+        assert_eq!(guard.check_outbound(2, 11), OutboundClipboard::Send);
+        assert_eq!(guard.check_outbound(2, 11), OutboundClipboard::Unchanged);
+        // Focusing Server 1 with local copy (seq 11) sends it once too.
+        assert_eq!(guard.check_outbound(1, 11), OutboundClipboard::Send);
     }
 }

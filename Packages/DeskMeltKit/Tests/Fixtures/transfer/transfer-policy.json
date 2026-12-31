@@ -1,0 +1,141 @@
+{
+  "about": "Shared parity fixture for P-transfer-resume: deterministic conflict filename resolution (Unicode/Chinese, compound .tar.* extensions, dotfiles, rename/overwrite/skip) and TransferCheckpoint resumability.",
+  "conflictCases": [
+    {
+      "name": "no conflict returns original under rename",
+      "filename": "设计图.dwg",
+      "existing": ["说明.txt"],
+      "policy": "rename",
+      "expected": "设计图.dwg"
+    },
+    {
+      "name": "no conflict returns original even under skip",
+      "filename": "新文档.docx",
+      "existing": ["旧文档.docx"],
+      "policy": "skip",
+      "expected": "新文档.docx"
+    },
+    {
+      "name": "chinese filename conflict renames to (1)",
+      "filename": "设计图.dwg",
+      "existing": ["设计图.dwg"],
+      "policy": "rename",
+      "expected": "设计图 (1).dwg"
+    },
+    {
+      "name": "chinese filename increments past existing (1) and (2)",
+      "filename": "设计图.dwg",
+      "existing": ["设计图.dwg", "设计图 (1).dwg", "设计图 (2).dwg"],
+      "policy": "rename",
+      "expected": "设计图 (3).dwg"
+    },
+    {
+      "name": "compound tar.gz preserves double extension",
+      "filename": "archive.tar.gz",
+      "existing": ["archive.tar.gz"],
+      "policy": "rename",
+      "expected": "archive (1).tar.gz"
+    },
+    {
+      "name": "compound tar.xz with uppercase preserves original casing",
+      "filename": "backup.TAR.XZ",
+      "existing": ["backup.TAR.XZ", "backup (1).TAR.XZ"],
+      "policy": "rename",
+      "expected": "backup (2).TAR.XZ"
+    },
+    {
+      "name": "dotfile without extension appends (1) at end",
+      "filename": ".env",
+      "existing": [".env"],
+      "policy": "rename",
+      "expected": ".env (1)"
+    },
+    {
+      "name": "dotfile with secondary extension splits at last dot",
+      "filename": ".env.local",
+      "existing": [".env.local"],
+      "policy": "rename",
+      "expected": ".env (1).local"
+    },
+    {
+      "name": "extensionless file appends (1)",
+      "filename": "README",
+      "existing": ["README"],
+      "policy": "rename",
+      "expected": "README (1)"
+    },
+    {
+      "name": "multiple non-compound dots split at final extension",
+      "filename": "report.v2.pdf",
+      "existing": ["report.v2.pdf"],
+      "policy": "rename",
+      "expected": "report.v2 (1).pdf"
+    },
+    {
+      "name": "overwrite returns original even when existing",
+      "filename": "设计图.dwg",
+      "existing": ["设计图.dwg"],
+      "policy": "overwrite",
+      "expected": "设计图.dwg"
+    },
+    {
+      "name": "skip returns null when existing",
+      "filename": "设计图.dwg",
+      "existing": ["设计图.dwg"],
+      "policy": "skip",
+      "expected": null
+    }
+  ],
+  "checkpointCases": [
+    {
+      "name": "partial transfer with matching total bytes can resume",
+      "transferId": 101,
+      "relativePath": "图纸/装配体.sldasm",
+      "totalBytes": 1048576,
+      "receivedBytes": 262144,
+      "expectedTotalBytes": 1048576,
+      "expectedPartFilename": "图纸/装配体.sldasm.easyapp.part",
+      "expectedCanResume": true
+    },
+    {
+      "name": "zero received bytes cannot resume",
+      "transferId": 102,
+      "relativePath": "report.pdf",
+      "totalBytes": 4096,
+      "receivedBytes": 0,
+      "expectedTotalBytes": 4096,
+      "expectedPartFilename": "report.pdf.easyapp.part",
+      "expectedCanResume": false
+    },
+    {
+      "name": "already complete checkpoint cannot resume",
+      "transferId": 103,
+      "relativePath": "report.pdf",
+      "totalBytes": 4096,
+      "receivedBytes": 4096,
+      "expectedTotalBytes": 4096,
+      "expectedPartFilename": "report.pdf.easyapp.part",
+      "expectedCanResume": false
+    },
+    {
+      "name": "mismatched total bytes cannot resume",
+      "transferId": 104,
+      "relativePath": "report.pdf",
+      "totalBytes": 4096,
+      "receivedBytes": 1024,
+      "expectedTotalBytes": 8192,
+      "expectedPartFilename": "report.pdf.easyapp.part",
+      "expectedCanResume": false
+    },
+    {
+      "name": "zero-byte file cannot resume",
+      "transferId": 105,
+      "relativePath": "empty.txt",
+      "totalBytes": 0,
+      "receivedBytes": 0,
+      "expectedTotalBytes": 0,
+      "expectedPartFilename": "empty.txt.easyapp.part",
+      "expectedCanResume": false
+    }
+  ]
+}

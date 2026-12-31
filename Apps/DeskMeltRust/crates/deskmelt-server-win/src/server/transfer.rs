@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime};
 const REPORT_EVERY: Duration = Duration::from_secs(5);
 
 use dm_core::file_transfer_endpoint::{Action, Configuration, FileTransferEndpoint, Handled, Reason};
-use dm_core::transfer::move_into;
+use dm_core::transfer_policy::move_into_with_policy;
 use dm_protocol::files::{CLIENT_IDS, SERVER_IDS};
 use dm_protocol::{ControlMessage, FileOffer, FilePacket, FilePurpose, FileTransferOutcome, WireMessage};
 
@@ -417,9 +417,12 @@ fn finish_drop(
 }
 
 fn save(server: &Server, paths: &[PathBuf]) -> FileTransferOutcome {
-    let configured = server.settings.read().unwrap().file_save_folder.trim().to_string();
+    let (configured, conflict_policy) = {
+        let s = server.settings.read().unwrap();
+        (s.file_save_folder.trim().to_string(), s.file_conflict_policy)
+    };
     let folder = if configured.is_empty() { known_folder::downloads() } else { PathBuf::from(configured) };
-    match move_into(paths, &folder) {
+    match move_into_with_policy(paths, &folder, conflict_policy) {
         Ok(moved) => {
             for path in &moved {
                 known_folder::mark_downloaded(path);

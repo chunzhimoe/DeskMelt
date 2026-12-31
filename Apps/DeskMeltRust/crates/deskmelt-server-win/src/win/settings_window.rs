@@ -133,6 +133,7 @@ enum Action {
     ToggleRequireEncryption,
     ToggleAllowLegacyPlaintext,
     ToggleYieldToLocalInput,
+    ToggleClipboardSharing,
     ToggleDeviceControl(String),
     RevokeDevice(String),
     DeleteDevice(String),
@@ -205,6 +206,7 @@ struct State {
     require_encryption: bool,
     allow_legacy_plaintext_on_tailscale: bool,
     yield_to_local_input: bool,
+    clipboard_sharing_enabled: bool,
     copied_recently: bool,
     allows_other_users: bool,
     allows_file_transfer: bool,
@@ -710,6 +712,7 @@ fn create(server: Arc<Server>) -> Result<()> {
         require_encryption: settings.require_encryption,
         allow_legacy_plaintext_on_tailscale: settings.allow_legacy_plaintext_on_tailscale,
         yield_to_local_input: settings.yield_to_local_input,
+        clipboard_sharing_enabled: settings.clipboard_sharing_enabled,
         copied_recently: false,
         allows_other_users: settings.allows_other_tailscale_users,
         allows_file_transfer: settings.allows_file_transfer,
@@ -1299,6 +1302,7 @@ fn paint(state: &mut State) -> EditRects {
     let require_encryption = state.require_encryption;
     let allow_legacy_plaintext = state.allow_legacy_plaintext_on_tailscale;
     let yield_to_local_input = state.yield_to_local_input;
+    let clipboard_sharing_enabled = state.clipboard_sharing_enabled;
     let trusted_devices = if active_page == 1 { state.server.trusted_device_list() } else { Vec::new() };
     let sharing_policy = if active_page == APP_SHARING_PAGE {
         state.server.settings.read().unwrap().app_sharing_policy.clone()
@@ -1459,7 +1463,7 @@ fn paint(state: &mut State) -> EditRects {
                 y += ph + SECTION_GAP;
 
                 // Security: Encryption, Device Fingerprint & Local Coexistence card
-                let enc_card_h = row_h * 4.0;
+                let enc_card_h = row_h * 5.0;
                 ctx.section_card(Rect::new(left, y, CONTENT_WIDTH, enc_card_h));
                 ctx.c.text(&text("settings.device_fingerprint", &[]), Rect::new(inner_x, y, 170.0, row_h), &ctx.c.formats.body_vcenter, ctx.c.palette.text);
                 ctx.c.text(&device_fingerprint, Rect::new(inner_x + 170.0, y, inner_w - 170.0, row_h), &ctx.c.formats.mono_right, ctx.c.palette.secondary);
@@ -1486,6 +1490,14 @@ fn paint(state: &mut State) -> EditRects {
                     yield_to_local_input,
                     true,
                     Action::ToggleYieldToLocalInput,
+                );
+                ctx.c.line((inner_x, y + 4.0 * row_h), (inner_x + inner_w, y + 4.0 * row_h), ctx.c.palette.divider, 1.0);
+                ctx.draw_checkbox(
+                    Rect::new(inner_x, y + 4.0 * row_h + SECTION_ROW_PAD_Y, inner_w, CONTROL_HEIGHT),
+                    &text("settings.clipboard_sharing", &[]),
+                    clipboard_sharing_enabled,
+                    true,
+                    Action::ToggleClipboardSharing,
                 );
                 y += enc_card_h + 6.0;
 
@@ -2136,6 +2148,7 @@ fn save_current() -> bool {
             state.require_encryption,
             state.allow_legacy_plaintext_on_tailscale,
             state.yield_to_local_input,
+            state.clipboard_sharing_enabled,
         ))
     });
     let Some((
@@ -2160,6 +2173,7 @@ fn save_current() -> bool {
         require_encryption,
         allow_legacy_plaintext_on_tailscale,
         yield_to_local_input,
+        clipboard_sharing_enabled,
     )) = snapshot
     else {
         return true;
@@ -2193,6 +2207,7 @@ fn save_current() -> bool {
         require_encryption,
         allow_legacy_plaintext_on_tailscale,
         yield_to_local_input,
+        clipboard_sharing_enabled,
     };
 
     let result = {
@@ -2593,6 +2608,25 @@ fn act(action: Action, anchor: Option<Rect>) {
                     WINDOW.with(|slot| {
                         if let Some(s) = slot.borrow_mut().as_mut() {
                             s.yield_to_local_input = prev;
+                        }
+                    });
+                }
+                invalidate(hwnd);
+            }
+        }
+        Action::ToggleClipboardSharing => {
+            let prev = WINDOW.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                let s = slot.as_mut()?;
+                let prev = s.clipboard_sharing_enabled;
+                s.clipboard_sharing_enabled = !prev;
+                Some((s.hwnd, prev))
+            });
+            if let Some((hwnd, prev)) = prev {
+                if !save_current() {
+                    WINDOW.with(|slot| {
+                        if let Some(s) = slot.borrow_mut().as_mut() {
+                            s.clipboard_sharing_enabled = prev;
                         }
                     });
                 }

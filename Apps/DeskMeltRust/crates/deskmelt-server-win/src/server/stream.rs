@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use dm_core::annexb::NAL_LENGTH_SIZE;
 use dm_core::elevated_control::{Consent, DisplayCapture};
 use dm_core::flow::{AckTracker, BitrateController, recommended_bit_rate};
+use dm_core::perf_stats::PerfStatsAggregator;
 use dm_core::scale::CaptureScaleController;
 use dm_core::stream_activity;
 use dm_protocol::{
@@ -492,6 +493,9 @@ struct State {
     refine_rate: i64,
     /// The delay samples of this second (count, largest in milliseconds), for the flow line of the log (W-23).
     delay_samples: (u32, f64),
+    /// Real-time rolling-window performance telemetry aggregator (only real measured encode/frame/RTT samples).
+    perf: PerfStatsAggregator,
+    perf_started: Instant,
     sequence: u32,
     counters: Counters,
     last_tick: Instant,
@@ -833,6 +837,17 @@ impl Stream {
                 refine_bytes: 0,
                 refine_rate: 0,
                 delay_samples: (0, 0.0),
+                perf: PerfStatsAggregator::new(
+                    match codec {
+                        VideoCodec::Hevc => "hevc",
+                        VideoCodec::H264 => "h264",
+                    },
+                    match codec {
+                        VideoCodec::Hevc => context.server.encoding_capabilities.hevc_encoder.is_some(),
+                        VideoCodec::H264 => context.server.encoding_capabilities.h264_encoder.is_some(),
+                    },
+                ),
+                perf_started: Instant::now(),
             }),
             ended: AtomicBool::new(false),
             has_announced: AtomicBool::new(false),
@@ -1522,6 +1537,10 @@ impl Shared {
         state.counters.sent += 1;
         state.counters.encode_total += encoded.encode_milliseconds;
         state.counters.encode_max = state.counters.encode_max.max(encoded.encode_milliseconds);
+        let now_ms = state.perf_started.elapsed().as_millis() as u64;
+        state.perf.record_frame(now_ms, frame_bytes as u64);
+        state.perf.record_encode(encoded.encode_milliseconds);
+        state.perf.record_packets(now_ms, 1, 0);
         let packet = VideoPacket {
             stream_id: self.id,
             frame_sequence: sequence,
@@ -1791,6 +1810,13 @@ impl Shared {
             state.set_bit_rate(rate);
         }
         let average_encode = if counters.sent > 0 { counters.encode_total / counters.sent as f64 } else { 0.0 };
+        if let Some(rtt_sec) = state.acks.base_round_trip() {
+            state.perf.record_rtt(rtt_sec * 1000.0);
+        }
+        let idle_throttled = counters.sent == 0 || state.holds_frame();
+        state.perf.set_idle_throttled(idle_throttled);
+        let perf_now_ms = state.perf_started.elapsed().as_millis() as u64;
+        let _perf_snapshot = state.perf.compute_snapshot(perf_now_ms, 1000);
         // A changed scale gives the next frame another size, which rebuilds the encoder.
         state.scale.update(average_encode, counters.sent as u32);
         if !self.has_announced.load(Ordering::Acquire) {
@@ -2263,6 +2289,8 @@ mod codec_tests {
                 refine_bytes: 0,
                 refine_rate: 0,
                 delay_samples: (0, 0.0),
+                perf: PerfStatsAggregator::new("h264", false),
+                perf_started: Instant::now(),
                 sequence: 0,
                 counters: Counters::default(),
                 last_tick: Instant::now(),
