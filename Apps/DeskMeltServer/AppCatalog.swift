@@ -43,7 +43,7 @@ enum AppCatalog {
                 ?? (bundle.infoDictionary?["CFBundleDisplayName"] as? String)
                 ?? (bundle.localizedInfoDictionary?["CFBundleName"] as? String)
                 ?? (bundle.infoDictionary?["CFBundleName"] as? String)
-                ?? fm.displayName(atPath: url.path)
+                ?? FileManager.default.displayName(atPath: url.path)
             let displayName = rawName.hasSuffix(".app") ? String(rawName.dropLast(4)) : rawName
             let version = (bundle.infoDictionary?["CFBundleShortVersionString"] as? String)
                 ?? (bundle.infoDictionary?["CFBundleVersion"] as? String)
