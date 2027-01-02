@@ -282,7 +282,7 @@ private final class Collected: @unchecked Sendable {
         let incoming = root.appending(path: "a.txt")
         try Data("new".utf8).write(to: incoming)
         let moved = try FileStaging.move([incoming], into: folder)
-        #expect(moved.map(\.lastPathComponent) == ["a 2.txt"])
+        #expect(moved.map(\.lastPathComponent) == ["a (1).txt"])
         #expect(try String(contentsOf: folder.appending(path: "a.txt"), encoding: .utf8) == "old")
         #expect(try String(contentsOf: moved[0], encoding: .utf8) == "new")
     }
