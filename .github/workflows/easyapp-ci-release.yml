@@ -13,6 +13,11 @@ on:
       - main
   workflow_dispatch:
     inputs:
+      macos_runner:
+        description: macOS runner (the package is always arm64)
+        type: choice
+        default: macos-26
+        options: [macos-26, macos-26-intel]
       skip_tests:
         description: Skip unit tests during manual dispatch
         type: boolean
@@ -57,6 +62,51 @@ jobs:
         working-directory: Apps/DeskMeltRust
         run: cargo check --workspace --tests --target x86_64-pc-windows-msvc --locked
 
+  # 需要 macOS 26 SDK（DMTheme 用到 glassEffect），macos-15 自带的 Xcode 16.4 编不过。
+  # arm64 runner 偶尔容量不足、一直排不到：手动运行时可选 macos-26-intel，推送和 tag 则设仓库变量
+  # MACOS_RUNNER 后重跑本任务。Intel runner 交叉编译出的同样是 arm64 包。
+  build-macos:
+    name: Build macOS arm64 Apps (.zip & .dmg)
+    needs: verify-parity-and-rust
+    runs-on: ${{ inputs.macos_runner || vars.MACOS_RUNNER || 'macos-26' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      # 托管 runner 是虚拟机，没有硬件视频编解码器
+      - name: Run DeskMeltKit tests
+        if: ${{ inputs.skip_tests != true }}
+        run: swift test --package-path Packages/DeskMeltKit --skip VideoRoundTripTests --skip WindowsEncoderFixtureTests
+
+      - name: Build and package macOS apps
+        run: scripts/build-easyapp-macos.sh --clt --arch arm64 --output-dir dist/easyapp-macos
+
+      - name: Verify architecture, signature and disk images
+        run: |
+          set -euo pipefail
+          cd dist/easyapp-macos
+          for bin in \
+            DeskMelt.app/Contents/MacOS/DeskMelt \
+            DeskMelt.app/Contents/Library/Helpers/DeskMeltProxy.app/Contents/MacOS/DeskMeltProxy \
+            DeskMeltServer.app/Contents/MacOS/DeskMeltServer; do
+            test "$(lipo -archs "$bin")" = arm64
+          done
+          # 打包脚本在 hdiutil 失败时只警告，这里要求两个 DMG 都在且完好
+          for app in DeskMelt DeskMeltServer; do
+            codesign --verify --deep --strict "$app.app"
+            hdiutil verify "$app"-[0-9]*-macos-arm64.dmg
+          done
+
+      - name: Upload macOS build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: easyapp-macos-arm64
+          path: |
+            dist/easyapp-macos/*.zip
+            dist/easyapp-macos/*.dmg
+            dist/easyapp-macos/SHA256SUMS.txt
+          if-no-files-found: error
+
   build-windows-x64:
     name: Build Windows x64 Portable & NSIS Installers
     needs: verify-parity-and-rust
@@ -96,12 +146,19 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs:
       - verify-parity-and-rust
+      - build-macos
       - build-windows-x64
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: easyapp-macos-arm64
+          path: release-assets/macos
 
       - name: Download Windows x64 artifacts
         uses: actions/download-artifact@v8
@@ -115,6 +172,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           mkdir -p release-assets/all
+          cp release-assets/macos/*.zip release-assets/macos/*.dmg release-assets/all/
           cp release-assets/windows/*.zip release-assets/windows/*.exe release-assets/all/
           (cd release-assets/all && sha256sum * > SHA256SUMS.txt)
           if gh release view "$TAG" >/dev/null 2>&1; then

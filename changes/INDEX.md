@@ -13,3 +13,4 @@
 | 2026-12-31 | Phase 8 | 跨平台 CI/Release 工作流、打包脚本、全套交付文档、MIT 合规与测试报告 | [2026-12-31_phase8_ci_docs_release.md](2026-12-31_phase8_ci_docs_release.md) | `feat/easyapp` |
 | 2026-12-31 | Build Fix | 支持本机 CLT 打包 macOS arm64 `.app` 与修复 Windows `makensis.exe` 路径分隔符 | [2026-12-31_local_macos_clt_and_win_nsis_fix.md](2026-12-31_local_macos_clt_and_win_nsis_fix.md) | `feat/easyapp` |
 | 2026-12-31 | Hotfix | EasyTier 模式自动放行本机活跃私网子网并明确握手 EOF 报错 | [2026-12-31_fix_easytier_subnet_handshake_eof.md](2026-12-31_fix_easytier_subnet_handshake_eof.md) | `feat/easyapp` |
+| 2027-01-02 | Build | 云端构建 macOS arm64 安装包（`macos-26` runner），不再本机打包 | [2027-01-02_云端构建macOS安装包.md](2027-01-02_云端构建macOS安装包.md) | `feat/easyapp` |
